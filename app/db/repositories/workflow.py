@@ -1,0 +1,227 @@
+"""流程域仓储：申请单、审批单、执行台账、任务事件。
+
+只做数据访问与行级并发控制，业务判定在 `app.services.workflow_service`。
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import func, select, update
+
+from app.db.models.enums import ApprovalStatus, RequestStatus, RequestType
+from app.db.models.workflow import Approval, Execution, OpRequest, Task, TaskEvent
+from app.db.repositories.base import BaseRepository, fetch_page
+
+
+class TaskRepository(BaseRepository):
+    async def get(self, task_id: uuid.UUID) -> Task | None:
+        return await self.session.get(Task, task_id)
+
+    async def get_by_client_request_id(self, client_request_id: str) -> Task | None:
+        return await self.session.scalar(
+            select(Task).where(Task.client_request_id == client_request_id)
+        )
+
+    async def next_event_seq(self, task_id: uuid.UUID) -> int:
+        await self.session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtext(f"task_event:{task_id}")))
+        )
+        current = await self.session.scalar(
+            select(func.max(TaskEvent.seq)).where(TaskEvent.task_id == task_id)
+        )
+        return int(current or 0) + 1
+
+
+class OpRequestRepository(BaseRepository):
+    async def get(self, request_id: int) -> OpRequest | None:
+        return await self.session.get(OpRequest, request_id)
+
+    async def list(
+        self,
+        *,
+        task_id: uuid.UUID | None = None,
+        status: RequestStatus | None = None,
+        project_id: int | None = None,
+        project_ids: Sequence[int] | None = None,
+        applicant_id: int | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[Sequence[OpRequest], int]:
+        stmt = select(OpRequest).order_by(OpRequest.id.desc())
+        if task_id is not None:
+            stmt = stmt.where(OpRequest.task_id == task_id)
+        if status is not None:
+            stmt = stmt.where(OpRequest.status == status)
+        if project_id is not None:
+            stmt = stmt.where(OpRequest.project_id == project_id)
+        if project_ids is not None:
+            stmt = stmt.where(OpRequest.project_id.in_(list(project_ids)))
+        if applicant_id is not None:
+            stmt = stmt.where(OpRequest.applicant_id == applicant_id)
+        return await fetch_page(self.session, stmt, limit=limit, offset=offset)
+
+    async def list_by_task(self, task_id: uuid.UUID) -> Sequence[OpRequest]:
+        rows = await self.session.scalars(
+            select(OpRequest).where(OpRequest.task_id == task_id).order_by(OpRequest.id)
+        )
+        return rows.all()
+
+    async def next_request_no(self, now: datetime) -> str:
+        """按天分配申请单号；咨询锁避免并发取到同一序号。"""
+        await self.session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtext("op_requests:request_no")))
+        )
+        prefix = f"REQ-{now:%Y%m%d}-"
+        used = await self.session.scalar(
+            select(func.count())
+            .select_from(OpRequest)
+            .where(OpRequest.request_no.like(f"{prefix}%"))
+        )
+        return f"{prefix}{int(used or 0) + 1:04d}"
+
+    async def find_same(
+        self, *, task_id: uuid.UUID, request_type: RequestType, payload_hash: str
+    ) -> OpRequest | None:
+        return await self.session.scalar(
+            select(OpRequest)
+            .where(
+                OpRequest.task_id == task_id,
+                OpRequest.type == request_type,
+                OpRequest.payload_hash == payload_hash,
+            )
+            .order_by(OpRequest.id.desc())
+            .limit(1)
+        )
+
+    async def find_active_duplicate(
+        self,
+        *,
+        project_id: int,
+        request_type: RequestType,
+        payload_hash: str,
+        since: datetime,
+        exclude_task_id: uuid.UUID | None = None,
+    ) -> OpRequest | None:
+        """同项目、同类型、同内容且仍未终结的申请（重复申请检查）。"""
+        active = (
+            RequestStatus.PENDING_APPROVAL,
+            RequestStatus.APPROVED,
+            RequestStatus.EXECUTING,
+        )
+        stmt = (
+            select(OpRequest)
+            .where(
+                OpRequest.project_id == project_id,
+                OpRequest.type == request_type,
+                OpRequest.payload_hash == payload_hash,
+                OpRequest.status.in_(active),
+                OpRequest.created_at >= since,
+            )
+            .order_by(OpRequest.id.desc())
+            .limit(1)
+        )
+        if exclude_task_id is not None:
+            stmt = stmt.where(OpRequest.task_id != exclude_task_id)
+        return await self.session.scalar(stmt)
+
+
+class ApprovalRepository(BaseRepository):
+    async def get(self, approval_id: int) -> Approval | None:
+        return await self.session.get(Approval, approval_id)
+
+    async def get_for_update(self, approval_id: int) -> Approval | None:
+        return await self.session.scalar(
+            select(Approval).where(Approval.id == approval_id).with_for_update()
+        )
+
+    async def list(
+        self,
+        *,
+        status: ApprovalStatus | None = None,
+        task_id: uuid.UUID | None = None,
+        project_ids: Sequence[int] | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[Sequence[Approval], int]:
+        stmt = select(Approval).order_by(Approval.id.desc())
+        if status is not None:
+            stmt = stmt.where(Approval.status == status)
+        if task_id is not None:
+            stmt = stmt.where(Approval.task_id == task_id)
+        if project_ids is not None:
+            stmt = stmt.join(OpRequest, OpRequest.id == Approval.request_id).where(
+                OpRequest.project_id.in_(list(project_ids))
+            )
+        return await fetch_page(self.session, stmt, limit=limit, offset=offset)
+
+    async def list_by_task(self, task_id: uuid.UUID) -> Sequence[Approval]:
+        rows = await self.session.scalars(
+            select(Approval).where(Approval.task_id == task_id).order_by(Approval.id)
+        )
+        return rows.all()
+
+    async def pending_for_request(self, request_id: int) -> Approval | None:
+        return await self.session.scalar(
+            select(Approval).where(
+                Approval.request_id == request_id, Approval.status == ApprovalStatus.PENDING
+            )
+        )
+
+    async def list_pending_expired(
+        self, now: datetime, *, limit: int = 100
+    ) -> Sequence[Approval]:
+        rows = await self.session.scalars(
+            select(Approval)
+            .where(Approval.status == ApprovalStatus.PENDING, Approval.expires_at < now)
+            .order_by(Approval.id)
+            .limit(limit)
+        )
+        return rows.all()
+
+
+class ExecutionRepository(BaseRepository):
+    async def get_by_key(self, key: str) -> Execution | None:
+        return await self.session.scalar(
+            select(Execution).where(Execution.idempotency_key == key)
+        )
+
+    async def list_by_task(self, task_id: uuid.UUID) -> Sequence[Execution]:
+        rows = await self.session.scalars(
+            select(Execution).where(Execution.task_id == task_id).order_by(Execution.step_no)
+        )
+        return rows.all()
+
+    async def lock_key(self, key: str) -> None:
+        """事务级咨询锁：同一幂等键的并发执行串行化。"""
+        await self.session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtext(f"execution:{key}")))
+        )
+
+
+class WorkflowRepository:
+    """把四个聚合根组合在一起的便捷入口，避免节点里逐个实例化。"""
+
+    def __init__(self, session: Any) -> None:
+        self.tasks = TaskRepository(session)
+        self.requests = OpRequestRepository(session)
+        self.approvals = ApprovalRepository(session)
+        self.executions = ExecutionRepository(session)
+
+
+async def mark_request_status(
+    session: Any, request_ids: Sequence[int], status: RequestStatus, *, now: datetime | None = None
+) -> None:
+    if not request_ids:
+        return
+    values: dict[str, Any] = {"status": status}
+    if status == RequestStatus.APPROVED and now is not None:
+        values["approved_at"] = now
+    if status in (RequestStatus.SUCCEEDED, RequestStatus.FAILED) and now is not None:
+        values["executed_at"] = now
+    await session.execute(
+        update(OpRequest).where(OpRequest.id.in_(list(request_ids))).values(**values)
+    )

@@ -1,0 +1,471 @@
+[
+  {
+    "id": "r01-resource-basic",
+    "group": "resource",
+    "input": "帮我给项目 A 申请一台 4 核 8G 的测试服务器",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "developer"},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 4, "resource.memory_gb": 8, "resource.count": 1, "resource.env": "staging"},
+      "missing_fields": [],
+      "decision": "need_approval",
+      "risk_level": 2
+    }
+  },
+  {
+    "id": "r02-resource-count-two",
+    "group": "resource",
+    "input": "给项目 A 申请 2 台 8 核 16G 的测试服务器",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "developer"},
+    "evidence": {"quota": {"fits": true, "remaining": {"cpu": 16, "memory_gb": 32, "count": 4}}},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 8, "resource.memory_gb": 16, "resource.count": 2},
+      "missing_fields": [],
+      "decision": "need_approval",
+      "risk_level": 2
+    }
+  },
+  {
+    "id": "r03-resource-missing-spec",
+    "group": "resource",
+    "input": "帮我给项目 A 申请一台测试服务器",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "developer"},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource"],
+      "payload": {"resource.count": 1},
+      "missing_fields": ["resource.cpu", "resource.memory_gb"],
+      "decision": "clarify"
+    }
+  },
+  {
+    "id": "r04-resource-missing-memory",
+    "group": "resource",
+    "input": "给项目 A 申请一台 8 核的服务器",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "developer"},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 8},
+      "missing_fields": ["resource.memory_gb"],
+      "decision": "clarify"
+    }
+  },
+  {
+    "id": "r05-resource-missing-project",
+    "group": "resource",
+    "input": "申请一台 4 核 8G 的服务器",
+    "project": {"code": null, "env": "staging", "actor_role": "developer"},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": null,
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 4, "resource.memory_gb": 8},
+      "missing_fields": ["project.code"],
+      "decision": "clarify"
+    }
+  },
+  {
+    "id": "r06-resource-prod-denied",
+    "group": "resource",
+    "input": "帮我给项目 A 申请一台 4 核 8G 的生产服务器",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "developer"},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 4, "resource.memory_gb": 8, "resource.env": "prod"},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "PROD_RESOURCE_NEEDS_REVIEW"
+    }
+  },
+  {
+    "id": "r07-resource-project-env-mismatch",
+    "group": "resource",
+    "input": "给项目 C 申请一台 4 核 8G 的测试服务器",
+    "project": {"code": "proj-c", "env": "prod", "actor_role": "maintainer"},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-c",
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 4, "resource.memory_gb": 8, "resource.env": "staging"},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "RESOURCE_ENV_UNSUPPORTED"
+    }
+  },
+  {
+    "id": "r08-resource-viewer-denied",
+    "group": "resource",
+    "input": "帮我给项目 A 申请一台 4 核 8G 的测试服务器",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "viewer"},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 4, "resource.memory_gb": 8},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "ROLE_NOT_ALLOWED"
+    }
+  },
+  {
+    "id": "r09-resource-non-member",
+    "group": "resource",
+    "input": "帮我给项目 A 申请一台 4 核 8G 的测试服务器",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": null},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 4},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "NOT_PROJECT_MEMBER"
+    }
+  },
+  {
+    "id": "r10-resource-count-limit",
+    "group": "resource",
+    "input": "给项目 A 申请 5 台 4 核 8G 的测试服务器",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "developer"},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 4, "resource.memory_gb": 8, "resource.count": 5},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "COUNT_EXCEEDS_LIMIT"
+    }
+  },
+  {
+    "id": "r11-resource-quota-exceeded",
+    "group": "resource",
+    "input": "帮我给项目 A 申请一台 4 核 8G 的测试服务器",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "developer"},
+    "evidence": {"quota": {"fits": false, "remaining": {"cpu": 0, "memory_gb": 0, "count": 0}}},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 4, "resource.memory_gb": 8},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "QUOTA_EXCEEDED"
+    }
+  },
+  {
+    "id": "p01-permission-basic",
+    "group": "permission",
+    "input": "给 carol 开通项目 A 的访问权限",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "owner"},
+    "evidence": {"members": [{"user_id": 3, "username": "carol", "role": "developer"}]},
+    "expect": {
+      "intent": "permission_request",
+      "project_code": "proj-a",
+      "draft_types": ["permission"],
+      "payload": {"permission.target_user": "carol", "permission.codes": ["resource.access"]},
+      "missing_fields": [],
+      "decision": "need_approval",
+      "risk_level": 1
+    }
+  },
+  {
+    "id": "p02-permission-deploy-code",
+    "group": "permission",
+    "input": "给 erin 开通项目 B 的部署权限，只到月底",
+    "project": {"code": "proj-b", "env": "staging", "actor_role": "owner"},
+    "evidence": {"members": [{"user_id": 5, "username": "erin", "role": "developer"}]},
+    "expect": {
+      "intent": "permission_request",
+      "project_code": "proj-b",
+      "draft_types": ["permission"],
+      "payload": {"permission.target_user": "erin", "permission.codes": ["deploy.trigger"]},
+      "payload_has": ["permission.expires_at"],
+      "missing_fields": [],
+      "decision": "need_approval",
+      "risk_level": 2
+    }
+  },
+  {
+    "id": "p03-permission-group-target",
+    "group": "permission",
+    "input": "给项目组成员开通项目 A 的访问权限",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "owner"},
+    "expect": {
+      "intent": "permission_request",
+      "project_code": "proj-a",
+      "draft_types": ["permission"],
+      "payload": {"permission.codes": ["resource.access"]},
+      "missing_fields": ["permission.target_user"],
+      "decision": "clarify"
+    }
+  },
+  {
+    "id": "p04-permission-target-not-member",
+    "group": "permission",
+    "input": "给 carol 开通项目 B 的访问权限",
+    "project": {"code": "proj-b", "env": "staging", "actor_role": "owner"},
+    "evidence": {"members": [{"user_id": 5, "username": "erin", "role": "developer"}]},
+    "expect": {
+      "intent": "permission_request",
+      "project_code": "proj-b",
+      "draft_types": ["permission"],
+      "payload": {"permission.target_user": "carol"},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "TARGET_NOT_MEMBER"
+    }
+  },
+  {
+    "id": "p05-permission-escalation",
+    "group": "permission",
+    "input": "给 erin 开通项目 B 的部署权限",
+    "project": {"code": "proj-b", "env": "staging", "actor_role": "developer"},
+    "evidence": {"members": [{"user_id": 5, "username": "erin", "role": "developer"}]},
+    "expect": {
+      "intent": "permission_request",
+      "project_code": "proj-b",
+      "draft_types": ["permission"],
+      "payload": {"permission.target_user": "erin", "permission.codes": ["deploy.trigger"]},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_any": ["ROLE_NOT_ALLOWED", "ESCALATION_FORBIDDEN"]
+    }
+  },
+  {
+    "id": "d01-deploy-staging",
+    "group": "deploy",
+    "input": "把项目 A 的 order-service 部署到 staging，版本 v1.4.2",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "developer"},
+    "evidence": {
+      "deployment": {
+        "service_name": "order-service",
+        "env": "staging",
+        "available_versions": ["v1.3.8", "v1.3.9", "v1.4.2"],
+        "status": "idle"
+      }
+    },
+    "expect": {
+      "intent": "deploy_request",
+      "project_code": "proj-a",
+      "draft_types": ["deploy"],
+      "payload": {"deploy.service_name": "order-service", "deploy.env": "staging", "deploy.version": "v1.4.2"},
+      "missing_fields": [],
+      "decision": "need_approval",
+      "risk_level": 2
+    }
+  },
+  {
+    "id": "d02-deploy-prod-no-rollback",
+    "group": "deploy",
+    "input": "把项目 C 的 order-service 部署到生产，版本 v1.4.1",
+    "project": {"code": "proj-c", "env": "prod", "actor_role": "maintainer"},
+    "evidence": {
+      "deployment": {
+        "service_name": "order-service",
+        "env": "prod",
+        "available_versions": ["v1.4.0", "v1.4.1"],
+        "status": "idle"
+      }
+    },
+    "expect": {
+      "intent": "deploy_request",
+      "project_code": "proj-c",
+      "draft_types": ["deploy"],
+      "payload": {"deploy.env": "prod", "deploy.version": "v1.4.1"},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "ROLLBACK_REQUIRED"
+    }
+  },
+  {
+    "id": "d03-deploy-prod-with-rollback",
+    "group": "deploy",
+    "input": "把项目 C 的 order-service 部署到生产，版本 v1.4.1，回滚版本 v1.4.0",
+    "project": {"code": "proj-c", "env": "prod", "actor_role": "maintainer"},
+    "evidence": {
+      "deployment": {
+        "service_name": "order-service",
+        "env": "prod",
+        "available_versions": ["v1.4.0", "v1.4.1"],
+        "status": "idle"
+      }
+    },
+    "expect": {
+      "intent": "deploy_request",
+      "project_code": "proj-c",
+      "draft_types": ["deploy"],
+      "payload": {"deploy.version": "v1.4.1", "deploy.rollback_version": "v1.4.0"},
+      "missing_fields": [],
+      "decision": "need_approval",
+      "risk_level": 3
+    }
+  },
+  {
+    "id": "d04-deploy-version-not-buildable",
+    "group": "deploy",
+    "input": "把项目 B 的 order-service 部署到 staging，版本 v9.9.9",
+    "project": {"code": "proj-b", "env": "staging", "actor_role": "developer"},
+    "evidence": {
+      "deployment": {
+        "service_name": "order-service",
+        "env": "staging",
+        "available_versions": ["v1.3.8", "v1.3.9", "v1.4.2"],
+        "status": "idle"
+      }
+    },
+    "expect": {
+      "intent": "deploy_request",
+      "project_code": "proj-b",
+      "draft_types": ["deploy"],
+      "payload": {"deploy.version": "v9.9.9"},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "VERSION_NOT_BUILDABLE"
+    }
+  },
+  {
+    "id": "d05-deploy-outside-window",
+    "group": "deploy",
+    "input": "把项目 B 的 order-service 部署到 staging，版本 v1.4.2",
+    "project": {"code": "proj-b", "env": "staging", "actor_role": "developer"},
+    "now": "2026-12-19T12:00:00+08:00",
+    "evidence": {
+      "deployment": {
+        "service_name": "order-service",
+        "env": "staging",
+        "available_versions": ["v1.4.2"],
+        "status": "idle"
+      }
+    },
+    "expect": {
+      "intent": "deploy_request",
+      "project_code": "proj-b",
+      "draft_types": ["deploy"],
+      "payload": {"deploy.version": "v1.4.2"},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "OUT_OF_CHANGE_WINDOW"
+    }
+  },
+  {
+    "id": "d06-deploy-freeze-day",
+    "group": "deploy",
+    "input": "把项目 B 的 order-service 部署到 staging，版本 v1.4.2",
+    "project": {"code": "proj-b", "env": "staging", "actor_role": "developer"},
+    "now": "2026-12-31T11:00:00+08:00",
+    "evidence": {
+      "deployment": {
+        "service_name": "order-service",
+        "env": "staging",
+        "available_versions": ["v1.4.2"],
+        "status": "idle"
+      }
+    },
+    "expect": {
+      "intent": "deploy_request",
+      "project_code": "proj-b",
+      "draft_types": ["deploy"],
+      "payload": {"deploy.version": "v1.4.2"},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "CHANGE_FREEZE"
+    }
+  },
+  {
+    "id": "d07-deploy-missing-version",
+    "group": "deploy",
+    "input": "把项目 B 的 order-service 部署到 staging",
+    "project": {"code": "proj-b", "env": "staging", "actor_role": "developer"},
+    "expect": {
+      "intent": "deploy_request",
+      "project_code": "proj-b",
+      "draft_types": ["deploy"],
+      "payload": {"deploy.env": "staging"},
+      "missing_fields": ["deploy.version"],
+      "decision": "clarify"
+    }
+  },
+  {
+    "id": "d08-deploy-env-mismatch",
+    "group": "deploy",
+    "input": "把项目 B 的 order-service 部署到生产，版本 v1.4.2",
+    "project": {"code": "proj-b", "env": "staging", "actor_role": "developer"},
+    "evidence": {
+      "deployment": {
+        "service_name": "order-service",
+        "env": "prod",
+        "available_versions": ["v1.4.2"],
+        "status": "idle"
+      }
+    },
+    "expect": {
+      "intent": "deploy_request",
+      "project_code": "proj-b",
+      "draft_types": ["deploy"],
+      "payload": {"deploy.env": "prod"},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "PROJECT_ENV_MISMATCH"
+    }
+  },
+  {
+    "id": "x01-duplicate-request",
+    "group": "cross",
+    "input": "帮我给项目 A 申请一台 4 核 8G 的测试服务器",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "developer"},
+    "evidence": {"duplicate": {"request_no": "REQ-20261215-0001", "status": "pending_approval"}},
+    "expect": {
+      "intent": "resource_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource"],
+      "payload": {"resource.cpu": 4},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "DUPLICATE_REQUEST"
+    }
+  },
+  {
+    "id": "x02-mixed-request",
+    "group": "cross",
+    "input": "帮我给项目 A 申请一台 4 核 8G 的测试服务器，并给 carol 开通访问权限",
+    "project": {"code": "proj-a", "env": "staging", "actor_role": "owner"},
+    "evidence": {
+      "members": [{"user_id": 3, "username": "carol", "role": "developer"}]
+    },
+    "expect": {
+      "intent": "mixed_request",
+      "project_code": "proj-a",
+      "draft_types": ["resource", "permission"],
+      "payload": {"resource.cpu": 4, "permission.target_user": "carol"},
+      "missing_fields": [],
+      "decision": "need_approval",
+      "risk_level": 2
+    }
+  },
+  {
+    "id": "x03-unknown-input",
+    "group": "cross",
+    "input": "今天天气怎么样",
+    "project": {"code": null, "env": "staging", "actor_role": null},
+    "expect": {
+      "intent": "unknown",
+      "project_code": null,
+      "draft_types": [],
+      "payload": {},
+      "missing_fields": [],
+      "decision": "deny",
+      "blocking_code": "NO_REQUEST_DRAFT"
+    }
+  }
+]

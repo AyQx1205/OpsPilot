@@ -1,0 +1,207 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from collections.abc import Iterator
+from contextlib import AsyncExitStack
+from pathlib import Path
+from typing import Any
+
+import asyncpg
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from mcp import ClientSession
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from app.core.config import AppEnv, Settings
+from app.main import create_app
+from app.mcp.client.manager import MCPError
+from app.mcp.server.app import mcp
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ALEMBIC_INI = PROJECT_ROOT / "alembic.ini"
+MIGRATIONS_DIR = PROJECT_ROOT / "migrations"
+
+# milvus-lite 在进程退出时会向已关闭的日志流写日志，屏蔽其回溯噪音
+logging.raiseExceptions = False
+
+BASE_DATABASE_URL = os.getenv(
+    "TEST_DATABASE_URL", "postgresql+asyncpg://opspilot:opspilot@127.0.0.1:15432/opspilot"
+)
+TEST_REDIS_URL = os.getenv("TEST_REDIS_URL", "redis://127.0.0.1:16379/0")
+ADMIN_TOKEN = "dev-admin-token"
+
+ALL_TABLES = (
+    "audit_logs",
+    "executions",
+    "approvals",
+    "op_requests",
+    "task_events",
+    "tasks",
+    "permissions",
+    "deployments",
+    "resource_quotas",
+    "resources",
+    "project_members",
+    "projects",
+    "users",
+)
+
+
+def _split_url(url: str) -> tuple[str, str]:
+    prefix, name = url.rsplit("/", 1)
+    return prefix, name
+
+
+def _asyncpg_dsn(url: str) -> str:
+    return url.replace("postgresql+asyncpg://", "postgresql://")
+
+
+async def _create_database_if_missing(admin_dsn: str, db_name: str) -> None:
+    conn = await asyncpg.connect(admin_dsn)
+    try:
+        exists = await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", db_name)
+        if not exists:
+            await conn.execute(f'CREATE DATABASE "{db_name}"')
+    finally:
+        await conn.close()
+
+
+async def _truncate_all(dsn: str) -> None:
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute(f"TRUNCATE TABLE {', '.join(ALL_TABLES)} RESTART IDENTITY CASCADE")
+    finally:
+        await conn.close()
+
+
+@pytest.fixture(scope="session")
+def database_url() -> str:
+    """集成测试专用库：自动创建 + 执行 Alembic 迁移，不污染开发库。"""
+    prefix, name = _split_url(BASE_DATABASE_URL)
+    test_name = name if name.endswith("_test") else f"{name}_test"
+    url = f"{prefix}/{test_name}"
+    admin_dsn = _asyncpg_dsn(f"{prefix}/postgres")
+    asyncio.run(_create_database_if_missing(admin_dsn, test_name))
+
+    config = Config(str(ALEMBIC_INI))
+    config.set_main_option("script_location", str(MIGRATIONS_DIR))
+    config.attributes["sqlalchemy_url"] = url
+    command.upgrade(config, "head")
+    return url
+
+
+@pytest.fixture
+def settings(database_url: str) -> Settings:
+    """构造测试配置：不读 .env，显式指定连接串与独立 Redis key 前缀。"""
+    return Settings(
+        _env_file=None,
+        app_env=AppEnv.TEST,
+        database_url=database_url,
+        redis_url=TEST_REDIS_URL,
+        redis_key_prefix="opspilot-test",
+        db_pool_size=2,
+        db_max_overflow=0,
+    )
+
+
+@pytest.fixture
+def app(settings: Settings) -> FastAPI:
+    return create_app(settings)
+
+
+@pytest.fixture
+def client(app: FastAPI) -> Iterator[TestClient]:
+    """with 语句会执行 lifespan；依赖不可用时服务仍可启动，探针如实上报。"""
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+TEST_REDIS_KEY_PREFIX = "opspilot-test"
+
+
+def _truncate_redis() -> None:
+    """清理测试专用前缀的 Redis 键，避免与本地开发数据互相污染。"""
+    import redis as redis_sync
+
+    client = redis_sync.from_url(TEST_REDIS_URL, decode_responses=True)
+    try:
+        keys = list(client.scan_iter(match=f"{TEST_REDIS_KEY_PREFIX}:*"))
+        if keys:
+            client.delete(*keys)
+    finally:
+        client.close()
+
+
+@pytest.fixture
+def clean_db(database_url: str) -> None:
+    """清空集成测试库中的全部数据，保证用例之间互不影响。"""
+    asyncio.run(_truncate_all(_asyncpg_dsn(database_url)))
+    _truncate_redis()
+
+
+@pytest.fixture
+def db_dsn(database_url: str) -> str:
+    """原生 asyncpg DSN，供需要直连数据库的用例使用。"""
+    return _asyncpg_dsn(database_url)
+
+
+@pytest.fixture
+def seeded_client(clean_db: None, client: TestClient) -> TestClient:
+    """已灌入种子数据的客户端。"""
+    response = client.post("/api/v1/admin/seed", headers={"X-Admin-Token": ADMIN_TOKEN})
+    assert response.status_code == 200, response.text
+    return client
+
+
+class McpCaller:
+    """内存 MCP 客户端：解开信封返回 data，业务失败抛 MCPError（与真实客户端一致）。
+
+    注意：anyio 的 cancel scope 要求会话与测试用例在同一个任务里开闭，
+    因此必须在用例内部 `async with McpCaller()`，不能做成 fixture 持有的长生命周期对象。
+    """
+
+    def __init__(self) -> None:
+        self._stack: AsyncExitStack | None = None
+        self._session: ClientSession | None = None
+
+    async def __aenter__(self) -> McpCaller:
+        self._stack = AsyncExitStack()
+        self._session = await self._stack.enter_async_context(
+            create_connected_server_and_client_session(mcp)
+        )
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        assert self._stack is not None
+        await self._stack.aclose()
+
+    async def close(self) -> None:
+        """与真实客户端接口对齐（会话由 __aexit__ 关闭）。"""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        assert self._session is not None
+        payload = (await self._session.call_tool(name, arguments)).structuredContent
+        assert isinstance(payload, dict), f"{name} 返回结构异常"
+        if not payload.get("ok"):
+            error = payload.get("error") or {}
+            raise MCPError(
+                str(error.get("message") or "工具调用失败"),
+                code=str(error.get("code") or "MCP_ERROR"),
+                details=error.get("details") or {},
+            )
+        data = payload.get("data")
+        return data if isinstance(data, dict) else {}
+
+    async def call(self, name: str, **arguments: Any) -> dict[str, Any]:
+        return await self.call_tool(name, arguments)
+
+
+@pytest.fixture
+def mcp_caller() -> type[McpCaller]:
+    """返回 McpCaller 类，由用例自己 async with 打开会话。"""
+    return McpCaller

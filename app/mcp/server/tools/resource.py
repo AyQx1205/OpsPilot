@@ -1,0 +1,292 @@
+"""资源管理工具：query_resource / check_quota / create_resource_request。"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any, cast
+
+from mcp.server.fastmcp import FastMCP
+from sqlalchemy import Numeric, select
+from sqlalchemy import cast as sa_cast
+
+from app.core import clock
+from app.db.models.enums import ProjectEnv, ResourceStatus, ResourceType, UserRole
+from app.db.models.resources import Resource
+from app.db.repositories.projects import ProjectRepository
+from app.db.repositories.resources import ResourceRepository
+from app.mcp.schemas import (
+    CheckQuotaInput,
+    CreateResourceRequestInput,
+    EnvName,
+    QueryResourceInput,
+    ResourceStatusName,
+    ResourceTypeName,
+)
+from app.mcp.server.guard import (
+    ToolContext,
+    ToolFailure,
+    execute,
+    require_capability,
+    require_member,
+)
+from app.services.quota_service import QuotaUsage, evaluate_request, list_quota_usage
+
+
+def _serialize(resource: Resource) -> dict[str, Any]:
+    return {
+        "id": resource.id,
+        "code": resource.code,
+        "project_id": resource.project_id,
+        "type": resource.type.value,
+        "spec": dict(resource.spec),
+        "status": resource.status.value,
+    }
+
+
+def _usage_of(usages: list[QuotaUsage], resource_type: ResourceType) -> QuotaUsage | None:
+    for usage in usages:
+        if usage.resource_type == resource_type:
+            return usage
+    return None
+
+
+def _limits(usage: QuotaUsage) -> dict[str, Any]:
+    return {
+        "cpu": float(usage.cpu_limit),
+        "memory_gb": float(usage.memory_limit_gb),
+        "max_count": usage.max_count,
+    }
+
+
+def _used(usage: QuotaUsage) -> dict[str, Any]:
+    return {
+        "cpu": float(usage.used_cpu),
+        "memory_gb": float(usage.used_memory_gb),
+        "count": usage.used_count,
+    }
+
+
+def _remaining(usage: QuotaUsage) -> dict[str, Any]:
+    return {
+        "cpu": float(usage.remaining_cpu),
+        "memory_gb": float(usage.remaining_memory_gb),
+        "count": usage.remaining_count,
+    }
+
+
+async def _query_resource(params: QueryResourceInput, ctx: ToolContext) -> dict[str, Any]:
+    if params.project_id is not None:
+        await require_member(ctx.session, project_id=params.project_id, actor_id=ctx.actor_id)
+    rows, total = await ResourceRepository(ctx.session).list(
+        project_id=params.project_id,
+        resource_type=ResourceType(params.resource_type) if params.resource_type else None,
+        status=ResourceStatus(params.status) if params.status else None,
+        min_cpu=params.min_cpu,
+        min_memory_gb=params.min_memory_gb,
+        limit=params.limit,
+    )
+    return {"items": [_serialize(row) for row in rows], "total": total}
+
+
+async def _check_quota(params: CheckQuotaInput, ctx: ToolContext) -> dict[str, Any]:
+    await require_member(ctx.session, project_id=params.project_id, actor_id=ctx.actor_id)
+    usage = _usage_of(
+        await list_quota_usage(ctx.session, params.project_id),
+        ResourceType(params.resource_type),
+    )
+    if usage is None:
+        raise ToolFailure("NOT_FOUND", f"项目 {params.project_id} 未配置该资源类型配额")
+    count = params.requested_count if params.requested_count is not None else 1
+    # 与 create_resource_request 口径一致：整单占用 = 单机规格 × 数量
+    fits, violations = evaluate_request(
+        usage,
+        cpu=Decimal(str(params.requested_cpu or 0)) * count,
+        memory_gb=Decimal(str(params.requested_memory_gb or 0)) * count,
+        count=count,
+    )
+    return {
+        "project_id": params.project_id,
+        "resource_type": params.resource_type,
+        "limit": _limits(usage),
+        "used": _used(usage),
+        "remaining": _remaining(usage),
+        "fits": fits,
+        "violations": violations,
+    }
+
+
+async def _create_resource_request(
+    params: CreateResourceRequestInput, ctx: ToolContext
+) -> dict[str, Any]:
+    role = await require_capability(
+        ctx.session, project_id=params.project_id, actor_id=ctx.actor_id, code="resource.request"
+    )
+    project = await ProjectRepository(ctx.session).get(params.project_id)
+    if project is None:
+        raise ToolFailure("NOT_FOUND", f"项目 {params.project_id} 不存在")
+
+    if params.env == ProjectEnv.PROD.value and role not in (UserRole.OWNER, UserRole.MAINTAINER):
+        raise ToolFailure(
+            "PERMISSION_DENIED",
+            "生产环境资源仅 owner/maintainer 可申请",
+            details={"role": role.value},
+        )
+    if project.env == ProjectEnv.STAGING and params.env == ProjectEnv.PROD.value:
+        raise ToolFailure(
+            "PROJECT_ENV_MISMATCH",
+            f"项目 {project.code} 为 staging 环境，不能申请生产资源",
+            details={"project_env": project.env.value, "requested_env": params.env},
+        )
+
+    resource_type = ResourceType(params.resource_type)
+    usage = _usage_of(await list_quota_usage(ctx.session, params.project_id), resource_type)
+    if usage is None:
+        raise ToolFailure("NOT_FOUND", f"项目 {project.code} 未配置 {params.resource_type} 配额")
+
+    fits, violations = evaluate_request(
+        usage,
+        cpu=Decimal(str(params.cpu)) * params.count,
+        memory_gb=Decimal(str(params.memory_gb)) * params.count,
+        count=params.count,
+    )
+    if not fits:
+        raise ToolFailure(
+            "QUOTA_EXCEEDED",
+            f"项目 {project.code} 配额不足：{', '.join(violations)}",
+            details={
+                "violations": violations,
+                "limit": _limits(usage),
+                "used": _used(usage),
+                "remaining": _remaining(usage),
+            },
+        )
+
+    spec = cast(Any, Resource.spec)
+    zone_prefix = "prd" if params.env == ProjectEnv.PROD.value else "stg"
+    stmt = (
+        select(Resource)
+        .where(
+            Resource.type == resource_type,
+            Resource.status == ResourceStatus.AVAILABLE,
+            spec["zone"].astext.like(f"{zone_prefix}%"),
+            sa_cast(spec["cpu"].astext, Numeric(10, 2)) >= Decimal(str(params.cpu)),
+            sa_cast(spec["memory_gb"].astext, Numeric(10, 2)) >= Decimal(str(params.memory_gb)),
+            sa_cast(spec["disk_gb"].astext, Numeric(10, 2)) >= Decimal(str(params.disk_gb)),
+        )
+        .order_by(Resource.id)
+        .limit(params.count)
+        .with_for_update()
+    )
+    picked = list((await ctx.session.scalars(stmt)).all())
+    if len(picked) < params.count:
+        raise ToolFailure(
+            "NO_RESOURCE_AVAILABLE",
+            f"可用 {params.resource_type} 资源不足，需要 {params.count} 台",
+            details={"requested": params.count, "available": len(picked)},
+        )
+
+    for resource in picked:
+        resource.status = ResourceStatus.ALLOCATED
+        resource.project_id = params.project_id
+    await ctx.session.flush()
+
+    return {
+        "resource_ids": [resource.id for resource in picked],
+        "codes": [resource.code for resource in picked],
+        "project_id": params.project_id,
+        "allocated_at": clock.now().isoformat(),
+    }
+
+
+def register(server: FastMCP) -> None:
+    @server.tool(
+        name="query_resource",
+        description="查询资源实例（只读）。不传 project_id 时查询全局资源池。",
+    )
+    async def query_resource(
+        actor: int,
+        project_id: int | None = None,
+        resource_type: ResourceTypeName | None = None,
+        status: ResourceStatusName | None = None,
+        min_cpu: float | None = None,
+        min_memory_gb: float | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        return await execute(
+            "query_resource",
+            QueryResourceInput,
+            {
+                "actor": actor,
+                "project_id": project_id,
+                "resource_type": resource_type,
+                "status": status,
+                "min_cpu": min_cpu,
+                "min_memory_gb": min_memory_gb,
+                "limit": limit,
+            },
+            _query_resource,
+            write=False,
+            actor=actor,
+        )
+
+    @server.tool(
+        name="check_quota",
+        description="查询项目配额、实时用量与余量，并给出能否满足本次请求的确定性结论（只读）。",
+    )
+    async def check_quota(
+        actor: int,
+        project_id: int,
+        resource_type: ResourceTypeName,
+        requested_cpu: float | None = None,
+        requested_memory_gb: float | None = None,
+        requested_count: int | None = None,
+    ) -> dict[str, Any]:
+        return await execute(
+            "check_quota",
+            CheckQuotaInput,
+            {
+                "actor": actor,
+                "project_id": project_id,
+                "resource_type": resource_type,
+                "requested_cpu": requested_cpu,
+                "requested_memory_gb": requested_memory_gb,
+                "requested_count": requested_count,
+            },
+            _check_quota,
+            write=False,
+            actor=actor,
+        )
+
+    @server.tool(
+        name="create_resource_request",
+        description="按规格从可用池分配资源并绑定项目（写操作，需幂等键）。",
+    )
+    async def create_resource_request(
+        actor: int,
+        project_id: int,
+        resource_type: ResourceTypeName,
+        cpu: float,
+        memory_gb: float,
+        env: EnvName,
+        idempotency_key: str,
+        disk_gb: float = 100,
+        count: int = 1,
+    ) -> dict[str, Any]:
+        return await execute(
+            "create_resource_request",
+            CreateResourceRequestInput,
+            {
+                "actor": actor,
+                "project_id": project_id,
+                "resource_type": resource_type,
+                "cpu": cpu,
+                "memory_gb": memory_gb,
+                "disk_gb": disk_gb,
+                "count": count,
+                "env": env,
+                "idempotency_key": idempotency_key,
+            },
+            _create_resource_request,
+            write=True,
+            actor=actor,
+        )

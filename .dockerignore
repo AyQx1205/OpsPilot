@@ -1,0 +1,18 @@
+# 构建上下文裁剪：依赖、缓存、运行数据、评测产物都不进镜像
+.venv/
+.git/
+.gitignore
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+__pycache__/
+*.pyc
+data/
+evals/report.md
+docs/
+tests/
+.env
+.env.*
+!.env.example

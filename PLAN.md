@@ -1,0 +1,686 @@
+# OpsPilot 开发计划与进度记录
+
+> 本文件是项目实际开发进度的唯一记录（依据 main.md 第十节）。
+> 规则：只有**已实现并通过测试**的功能才标记完成；未完成、未测试、存在风险的项如实列在「遗留问题」。
+> 每阶段结束停止，等待人工验收，不自动进入下一阶段。
+
+## 1. 进度总览
+
+| 阶段 | 主题 | 状态 | 验收时间 |
+|---|---|---|---|
+| 一 | 项目初始化与基础架构 | ✅ 已完成，待人工验收 | 2026-12-12 |
+| 二 | 数据库与模拟业务系统 | ✅ 已完成，待人工验收 | 2026-12-12 |
+| 三 | LangChain + LangGraph | ✅ 已完成，待人工验收 | 2026-12-12 |
+| 四 | RAG 知识库（BM25 + Milvus） | ✅ 已完成，待人工验收 | 2026-12-12 |
+| 五 | MCP 工具服务 | ✅ 已验收（自验收） | 2026-12-12 |
+| 六 | 策略引擎与人工审批 | ✅ 已验收（自验收） | 2026-12-12 |
+| 七 | Redis + Celery | ✅ 已验收（自验收） | 2026-12-12 |
+| 八 | Langfuse、测试与交付 | ✅ 已完成，待人工验收 | 2026-12-12 |
+
+图例：✅ 已实现并通过测试；🟡 已实现未测试；⬜ 未开始；⚠️ 存在问题。
+
+---
+
+## 2. 阶段一执行记录（2026-12-12）
+
+### 2.1 任务完成情况
+
+| # | 任务 | 文件 | 状态 |
+|---|---|---|---|
+| 1 | 依赖与工具链 | `pyproject.toml`、`.gitignore` | ✅ |
+| 2 | 配置中心（必填校验 + 分环境默认值） | `app/core/config.py` | ✅ |
+| 3 | 结构化日志（JSON + request_id/task_id contextvar） | `app/core/logging.py` | ✅ |
+| 4 | 统一异常体系与处理器 | `app/core/errors.py` | ✅ |
+| 5 | 身份（X-User-Id、管理员令牌） | `app/core/security.py`、`app/api/deps.py` | ✅ |
+| 6 | 应用入口（lifespan、request_id 中间件、路由、异常注册） | `app/main.py` | ✅ |
+| 7 | 探针与元信息接口 | `app/api/v1/health.py`、`app/api/router.py` | ✅ |
+| 8 | 基础设施客户端 | `app/db/session.py`、`app/core/redis.py`、`app/core/clock.py`、`app/core/ids.py` | ✅ |
+| 9 | 容器环境 | `docker-compose.yml`、`docker/Dockerfile` | 🟡 compose 的 postgres/redis 已验证；api 镜像未构建验证 |
+| 10 | 环境变量清单 | `.env.example` | ✅ |
+| 11 | 测试（unit + integration） | `tests/conftest.py`、`tests/unit/*`、`tests/integration/test_health.py` | ✅ |
+| 12 | README 骨架 | `README.md` | ✅ |
+
+代码范围确认：**不含** ORM 模型、LangGraph、MCP、Celery 任何实现。
+
+### 2.2 验收结果（真实输出）
+
+环境：Windows + Python 3.13.7（见偏差 1）、Docker 29.6.2、asyncpg 0.32.0、FastAPI 0.168.0。
+
+| 验收项 | 结果 |
+|---|---|
+| `docker compose up -d postgres redis` | 两个容器 `Up (healthy)`，端口 15432 / 16379 |
+| `GET /healthz` | `{"status":"ok","service":"OpsPilot","version":"0.1.0"}` |
+| `GET /readyz` | `{"status":"ok","checks":{"postgres":"ok","redis":"ok"}}` |
+| `GET /api/v1/meta` | `{"app":"OpsPilot","version":"0.1.0","env":"local","llm_mode":"rule","embedding_mode":"hash","langfuse_enabled":false}` |
+| `GET /docs` | HTTP 200 |
+| `GET /api/v1/nope` | `{"code":"NOT_FOUND","message":"Not Found","request_id":"27d1c7…"}`，request_id 与日志一致 |
+| 缺失必填环境变量 | 启动即失败：`RuntimeError: 缺少必填环境变量：DATABASE_URL, REDIS_URL。请参考 .env.example 创建 .env 文件` |
+| `pytest -q -m "not integration"` | **25 passed**, 1 deselected（2.14s，无需 Docker） |
+| `pytest -q`（含集成） | **26 passed**, 1 warning（38.60s） |
+| `ruff check .` | All checks passed |
+| `mypy app` | Success: no issues found in 17 source files |
+
+### 2.3 偏差与决策（均已落地，需要你知晓）
+
+1. **Python 版本**：本机只有 3.13.7，未安装 3.12。`requires-python = ">=3.12"`，本地 venv 跑 3.13，**Docker 镜像固定 `python:3.12-slim`**，代码不使用 3.13 专有语法。影响：本地与容器解释器版本不同，若后续引入仅支持 3.12 的二进制轮子（如 milvus-lite）需在阶段四复核。
+2. **启动命令改为应用工厂**：`uvicorn app.main:create_app --factory`（原计划 `app.main:app`）。原因：模块级 `app = create_app()` 会在 import 阶段强制读取环境变量，导致测试无法注入独立配置。Compose 与 Dockerfile 已统一。
+3. **宿主端口改为 15432 / 16379**：本机已运行原生 PostgreSQL 并占用 5432（实测 PID 9104），导致 Docker 端口映射失效、连接全部打到本机实例（表现为 asyncpg 连接被重置、psycopg 报密码错误）。改端口后 asyncpg 连接与 `select 1` 正常。`.env.example`、`docker-compose.yml`、`tests/conftest.py` 已同步。
+4. **未采纳 psycopg**：排障期临时安装的 `psycopg[binary]` 已卸载，当前驱动固定 asyncpg，未写入 `pyproject.toml`。（备注：psycopg3 在 Windows 上要求 SelectorEventLoop，若阶段三 LangGraph 的 `AsyncPostgresSaver` 需要 psycopg，将单独评估并提前告知。）
+5. **`[project.scripts]` 未添加**：阶段一没有需要暴露的 CLI，计划条目此项未落地，改由阶段八的 `scripts/demo.ps1` 承担演示入口。
+
+### 2.4 遗留问题
+
+1. `docker compose build`（api 镜像）**未验证**，只验证了依赖容器与本地 uvicorn 启动。
+2. 身份仍是 `X-User-Id` 裸头；**用户存在性校验已在阶段二通过 `require_user` 依赖补齐**（`app/api/deps.py`，有集成测试覆盖）。生产仍需换 JWT/OIDC。
+3. 未做 CORS、限流、请求体大小限制（不在本项目范围，README 已声明）。
+4. FastAPI TestClient 有一条上游弃用告警（`httpx` → `httpx2`），来自依赖库而非项目代码，不影响结果。
+5. `.env.example` 中 Milvus / MCP / Langfuse / LLM 变量当前**未被代码使用**，按计划在阶段四、五、八启用。
+6. Redis 只实现了 `set_nx` / `get_or_set` 等能力，**尚无真实调用方**（阶段七接入），属于"已安装未用"，已在阶段七计划中兑现。
+
+### 2.5 建议的人工验收动作
+
+1. 读 `app/core/config.py`：必填项、驱动校验、`get_settings()` 的报错提示。
+2. 读 `app/core/errors.py`：四类 handler 与统一响应结构。
+3. 读 `app/main.py`：中间件顺序、request_id 生成与回写、lifespan 依赖不可用时"告警不阻断"的取舍。
+4. 本地复跑：`docker compose up -d postgres redis` → `pytest -q` → 启动 uvicorn → 浏览器打开 `/docs`。
+5. 确认端口 15432/16379 是否与你本机环境冲突。
+
+---
+
+## 3. 阶段二执行记录（2026-12-12）
+
+### 3.1 任务完成情况
+
+| # | 任务 | 文件 | 状态 |
+|---|---|---|---|
+| 1 | 13 张表 ORM 模型 + 枚举（VARCHAR + CHECK） | `app/db/base.py`、`app/db/models/*.py` | ✅ |
+| 2 | 仓储层（用户/项目/成员/资源/配额/权限/部署） | `app/db/repositories/*.py` | ✅ |
+| 3 | Alembic 异步迁移环境 + 初始迁移 | `alembic.ini`、`migrations/env.py`、`migrations/versions/afed2049463b_initial_schema.py` | ✅ |
+| 4 | 配额聚合与权限有效性判定 | `app/services/quota_service.py`、`app/services/permission_service.py` | ✅ |
+| 5 | 幂等种子数据与流程数据重置 | `app/services/seed_service.py` | ✅ |
+| 6 | 种子 CLI | `scripts/seed_demo.py` | ✅ |
+| 7 | 只读查询 API（用户/项目/成员/配额/资源/权限/部署） | `app/api/v1/catalog.py` | ✅ |
+| 8 | 管理 API（seed / reset） | `app/api/v1/admin.py` | ✅ |
+| 9 | 用户存在性校验依赖 | `app/api/deps.py::require_user` | ✅ |
+| 10 | 单元 + 集成测试 | `tests/unit/test_quota_rules.py`、`tests/unit/test_permission_rules.py`、`tests/integration/test_catalog_api.py`、`tests/integration/test_admin_seed.py` | ✅ |
+
+### 3.2 验收结果（真实输出）
+
+| 验收项 | 结果 |
+|---|---|
+| `alembic upgrade head` | 创建 13 张业务表（`information_schema` 计数 13，不含 `alembic_version`） |
+| `alembic check` | `No new upgrade operations detected.`（模型与迁移无漂移） |
+| `alembic downgrade base` → `upgrade head` | 往返成功，重新得到 13 张表 |
+| `POST /api/v1/admin/seed` 第 1 次 | `{"created":{"users":8,"projects":3,"members":12,"quotas":8,"resources":20,"deployments":6,"permissions":5}}` |
+| 同接口第 2 次 | 7 项计数全部为 `0`（幂等） |
+| `python scripts/seed_demo.py` | 输出全部 0，证明 CLI 与接口共用同一套幂等逻辑 |
+| `GET /api/v1/projects` | total=3，proj-a/b 为 staging、proj-c 为 prod |
+| `GET /api/v1/projects/1/quotas` | vm: limit 16 / used 8 / remaining 8；db: 8/4/4；k8s_ns: 8/0/8 |
+| `GET /api/v1/resources?status=available` | total=13（全部 20 条资源中已分配 5、维保 1、退役 1） |
+| `pytest -q -m "not integration"` | **37 passed**（1.34s） |
+| `pytest -q -m "integration"` | **14 passed**（5.87s，自动创建 `opspilot_test` 库并迁移） |
+| `ruff check .` / `mypy app` | 全部通过（42 个源文件） |
+
+### 3.3 偏差与决策（需要你知晓）
+
+1. **集成测试使用独立库 `opspilot_test`**：conftest 自动 `CREATE DATABASE` + `alembic upgrade head`，每个用例前 TRUNCATE。避免测试清空开发库的种子数据。
+2. **重置用 `DELETE` 而非 `TRUNCATE`**：`permissions.request_id` 外键指向 `op_requests`，`TRUNCATE ... CASCADE` 会连带清空权限主数据；改为先置空引用再按依赖顺序删除。
+3. **配额已用量不落库**：由 `resources` 表实时聚合（JSONB 字段 `->>` 后 cast 为 numeric）。数据量小，实时聚合比冗余计数器更不容易出错。
+4. **模型文件按 6 组拆分**（users / projects / resources / access / workflow / audit），比 docs 里的 5 组多一个 `access.py`（权限 + 部署），避免单文件过大。
+5. **新增两个 docs 未列出的接口**：`GET /users`（演示需要选人）、`GET /projects/{id}/quotas`（limit/used/remaining 三段视图，阶段六策略引擎也要用）。
+6. **审计查询接口未实现**：`audit_logs` 表已建，但当前没有写入方，查询接口留到阶段八与 Langfuse/演示一起补齐。
+7. **`seed_demo.py` 用 `sys.path` 兜底**：便于未安装为包时直接 `python scripts/seed_demo.py`。
+
+### 3.4 遗留问题
+
+1. 6 张流程/审计表（tasks、task_events、op_requests、approvals、executions、audit_logs）**只有 schema，没有任何读写代码**，阶段三起才使用。
+2. 配额聚合按资源类型逐条查询（每项目 ≤3 类），资源规模到万级需改为汇总表。
+3. 未做并发/压力测试；`version` 乐观锁、`uq_approval_pending` 等约束目前只靠迁移与单测保证，实际并发行为待阶段六验证。
+4. 只读接口未做字段级脱敏与限流；`email` 等字段当前全量返回。
+5. `docker compose build`（api 镜像）仍未验证，阶段八统一处理。
+
+### 3.5 建议的人工验收动作
+
+1. 读 `migrations/versions/afed2049463b_initial_schema.py`：确认 13 张表、CHECK 约束、两个部分唯一索引（`uq_permission_active`、`uq_approval_pending`）。
+2. 读 `app/db/models/resources.py` 与 `app/services/quota_service.py`：确认"已用量不落库、实时聚合"的实现方式。
+3. 读 `app/services/seed_service.py`：确认种子数据全部为确定性常量（无 `now()`），这是幂等的前提。
+4. 本地复跑：`docker compose up -d postgres redis` → `alembic upgrade head` → `python scripts/seed_demo.py` → `pytest -q`。
+5. 打开 `/docs`，试 `GET /api/v1/projects/1/quotas` 与 `POST /api/v1/admin/reset`。
+
+---
+
+## 4. 阶段三执行记录（2026-12-12）
+
+### 4.1 任务完成情况
+
+| # | 任务 | 文件 | 状态 |
+|---|---|---|---|
+| 1 | LLM 抽象协议 + 错误类型 | `app/agent/llm/base.py` | ✅ |
+| 2 | 规则实现（确定性，测试/评测默认） | `app/agent/llm/rule_based.py` | ✅ |
+| 3 | OpenAI 兼容实现 + 重试 + 降级包装 | `app/agent/llm/openai_compat.py`、`factory.py` | 🟡 无 API Key，真实调用未验证 |
+| 4 | 结构化输出目标模型 | `app/agent/llm/extraction.py` | ✅ |
+| 5 | 意图识别提示词 | `app/agent/prompts/intent.py` | ✅ |
+| 6 | 状态定义（含累加 reducer） | `app/agent/state.py` | ✅ |
+| 7 | 12 个节点 | `app/agent/nodes/understanding.py`、`context.py`、`decision.py`、`execution.py` | ✅（4 个节点为桩） |
+| 8 | 图装配与条件边 | `app/agent/graph.py` | ✅ |
+| 9 | Postgres 检查点 | `app/db/checkpoint.py` | ✅ |
+| 10 | 执行/恢复入口 | `app/agent/runner.py` | ✅ |
+| 11 | 三类 payload 契约 | `app/schemas/request_payload.py` | ✅ |
+| 12 | Windows 事件循环适配 | `app/core/compat.py`、`app/__init__.py` | ✅ |
+| 13 | 图导出脚本 | `scripts/export_graph.py`、`docs/graph.mmd`、`docs/graph.png` | ✅ |
+
+### 4.2 验收结果（真实输出）
+
+`LLM_MODE=rule`，四个样例实际运行结果：
+
+| 输入 | intent | drafts | 缺失参数 | 中断 | 终态 |
+|---|---|---|---|---|---|
+| 帮我给项目 A 申请一台 4 核 8G 的测试服务器，并给项目组成员开通访问权限 | mixed_request | resource, permission | permission.target_user | clarify | running |
+| 给 carol 开通项目 B 的部署权限，只到月底 | permission_request | permission | - | approval | running |
+| 把项目 C 的 order-service 部署到 staging，版本 v1.4.2 | deploy_request | deploy | - | approval | running |
+| 今天天气怎么样 | unknown | - | - | - | failed |
+
+真实数据库（`opspilot`）上跑通完整闭环：
+
+```
+task 7f6a12bd-1cdb-462d-9b7f-b8592cb58a43
+interrupt: {'type': 'approval', 'request_nos': ['DRY-01'], 'risk_level': 2, 'violations': [], 'expires_at': None}
+status: succeeded | verified: True
+意图：permission_request
+申请单：DRY-01
+策略判定：need_approval（风险等级 2）
+审批：approved（意见：同意）
+执行步骤 1（grant_permission）：成功
+最终状态：succeeded
+```
+
+测试与静态检查：
+
+| 命令 | 结果 |
+|---|---|
+| `pytest -q -m "not integration"` | **56 passed** |
+| `pytest -q`（含集成） | **71 passed**（9.20s） |
+| `ruff check .` | All checks passed |
+| `mypy app` | Success: no issues found in 62 source files |
+| `python scripts/export_graph.py` | 生成 `docs/graph.mmd`(943B) 与 `docs/graph.png`(42.8KB) |
+
+关键用例：clarify→审批→执行三段式全链路、审批拒绝后不执行、unknown 直接失败、追问轮次上限 2、补齐字段后进入审批、prod 部署风险等级 3、**换新图实例后按 thread_id 续跑成功**（`tests/integration/test_graph_checkpointer.py`）。
+
+### 4.3 偏差与决策（需要你知晓）
+
+1. **新增 psycopg3 依赖 + Windows 切换 SelectorEventLoop**（阶段二已预告）。LangGraph 的 `AsyncPostgresSaver` 只支持 psycopg，psycopg 异步在 Windows 不支持 ProactorEventLoop。适配收敛在 `app/core/compat.py`，由 `app/__init__.py` 在包导入时执行，**Linux/Docker 无任何变化**；业务层仍用 asyncpg。
+2. **`LLMClient` 只保留 `structured`**：finalize 用确定性模板拼装答案，保证结果可复现可审计；docs/workflow.md 里提到的 `text()` 暂不实现。
+3. **节点按阶段合并为 4 个文件**（understanding / context / decision / execution），而非 docs 写的"一节点一文件"，12 个函数仍在，职责不变。
+4. **decide / request / execute / verify 是临时实现**：临时策略"有申请即需审批，prod 部署风险 3"，`request` 只生成 `DRY-xx` 占位单号，`execute` 不调用 MCP。阶段六整体替换，接口（state 字段）已按 docs/workflow.md 定稿。
+5. **任务终态复用 `failed` + `error_code`**（`APPROVAL_REJECTED` / `POLICY_DENIED` / `CLARIFY_EXHAUSTED` 等），没有给 `TaskStatus` 增加 `rejected`，避免现在改 CHECK 约束。
+6. **群组授权只识别不落库**："项目组成员"这类目标会转成缺失字段追问具体账号，因为当前数据模型是单用户授权。
+7. **一处 `# type: ignore[arg-type]`**：LangGraph 1.x 对"返回节点函数的工厂"类型推断不精确，属已知上游问题。
+
+### 4.4 遗留问题
+
+1. `retrieve` / `gather` 是桩：RAG（阶段四）与 MCP 只读查询（阶段五）尚未接入，`knowledge` 与 `tool_context` 恒为空。
+2. `execute` 不产生真实副作用，也不写 `executions` 台账；幂等键目前是 `stub:` 前缀占位。
+3. 图结果**尚未写回 `tasks` 表**（tasks.status 不会更新），这一步与 API/Celery 一起在阶段七落地。
+4. `OpenAICompatClient` 只有代码，**没有用真实模型跑过**（无 API Key）；需要 key 后补 smoke 用例。
+5. checkpoint 表的体积与清理策略未验证（阶段八处理）。
+6. 查询类需求（intent=query）目前走到 finalize 记为 failed，还没有"只查询不申请"的回答路径。
+
+### 4.5 建议的人工验收动作
+
+1. 读 [graph.py](app/agent/graph.py)：条件边与 `route_after_validate` 的追问循环（含轮次上限）。
+2. 读 [runner.py](app/agent/runner.py)：为什么"首次执行"和"审批恢复"是两次独立调用，以及 `pending_interrupt` 的作用。
+3. 读 [understanding.py](app/agent/nodes/understanding.py) 的 `merge_clarification`：字段按类型归属，避免把 `target_user` 填到资源申请上。
+4. 看 [docs/graph.png](docs/graph.png) 与你预期的工作流是否一致。
+5. 复跑：`pytest -q`；再跑 `python scripts/export_graph.py` 确认图可重新生成。
+
+---
+
+## 5. 阶段四执行记录（2026-12-12）
+
+### 5.1 任务完成情况
+
+| # | 任务 | 文件 | 状态 |
+|---|---|---|---|
+| 1 | 四类规范语料（12 篇、带条款号） | `knowledge/{resource,permission,deploy,security}/*.md` | ✅ |
+| 2 | Markdown 加载（front matter 解析） | `app/rag/loaders.py` | ✅ |
+| 3 | 按章节/条款切分 | `app/rag/splitter.py` | ✅ |
+| 4 | 中文分词与查询特征 | `app/rag/tokenizer.py` | ✅ |
+| 5 | BM25 索引（jieba + JSON 持久化） | `app/rag/bm25_index.py` | ✅ |
+| 6 | 向量化（Hash / OpenAI） | `app/rag/embedder.py` | 🟡 Hash 已验证，OpenAI 无 key 未验证 |
+| 7 | Milvus 访问层（Lite / standalone 同代码） | `app/rag/milvus_store.py` | 🟡 Lite 已验证，standalone 未实测 |
+| 8 | RRF 融合 + 规则加权 | `app/rag/hybrid.py` | ✅ |
+| 9 | 混合检索入口与降级 | `app/rag/retriever.py` | ✅ |
+| 10 | ingest 编排 | `app/rag/ingest.py`、`scripts/ingest_kb.py` | ✅ |
+| 11 | 检索接入 `retrieve` 节点 | `app/agent/nodes/context.py`、`graph.py`、`runner.py` | ✅ |
+| 12 | 检索评测（25 条查询） | `evals/retrieval_queries.json`、`scripts/eval_retrieval.py` | ✅ |
+| 13 | 测试 | `tests/unit/test_knowledge_splitter.py`、`test_hybrid_fusion.py`、`tests/integration/test_retrieval.py` | ✅ |
+
+### 5.2 验收结果（真实输出）
+
+```
+python scripts/ingest_kb.py
+{ "documents": 12, "chunks": 81, "vectors": 81,
+  "collection": "opspilot_knowledge", "bm25_path": "D:\\OpsPilot\\data\\bm25_index.json" }
+
+python scripts/eval_retrieval.py
+queries=25 hit@3=0.960 mrr=0.960 threshold=0.8   （退出码 0）
+```
+
+真实工作流中知识已注入状态：
+
+```
+输入：把项目 C 的 order-service 部署到生产，版本 v1.4.2，回滚版本 v1.4.1
+intent: deploy_request
+knowledge hits: 5
+ - DC-001#4.1  {'bm25': 15.34,  'vector': 0.3143, 'final': 0.0748}
+ - DC-001#4.2  {'bm25': 8.70,   'vector': 0.1474, 'final': 0.06867}
+ - DC-003#9.1  {'bm25': 9.08,   'vector': 0.1877, 'final': 0.04004}
+ - DC-003#9.2  {'bm25': 7.67,   'vector': 0.1574, 'final': 0.03915}
+ - DC-003#8.2  {'bm25': 6.11,   'vector': 0.1003, 'final': 0.03514}
+interrupt: {'type': 'approval', 'risk_level': 3}
+```
+
+| 命令 | 结果 |
+|---|---|
+| `pytest -q` | **83 passed**（16.78s） |
+| `pytest -q -m "not integration"` | 66 passed |
+| `ruff check .` | All checks passed |
+| `mypy app` | Success: no issues found in 73 source files |
+
+### 5.3 偏差与决策（需要你知晓）
+
+1. **pymilvus 必须锁 2.x**：pymilvus 3.x 移除了本地文件 URI（只接受 http(s)），而 PyPI 上的 `milvus-lite` 只有 3.x 版本。组合 `pymilvus>=2.5,<3` + `milvus-lite>=3.0,<4` 实测可用，已写入 `pyproject.toml`。这是阶段二标注的"3.13 轮子风险"的真实结果。
+2. **环境变量 `MILVUS_URI` 改名为 `VECTOR_DB_URI`**：pymilvus 自动读取 `MILVUS_URI` 并在 **import 期**解析为 HTTP 地址，传本地文件路径会直接抛 `ConnectionConfigException`。改名后应用配置与 pymilvus 互不干扰。
+3. **集合必须显式 `load_collection`**：Milvus 集合默认 released，直接检索报 `code=101`。已在 `MilvusStore` 内封装（首次访问自动 load）。
+4. **BM25 持久化为 JSON（chunks + tokens）**：`rank_bm25` 对象不可序列化，因此存 token 列表，加载时重建；既避免每次启动重复分词，又让索引可读可 diff。
+5. **HashEmbedder 不是语义向量**：它把 token 哈希到固定维度，只保证"词项重叠 → 余弦相似"，用于离线测试与降级。真实语义检索需 `EMBEDDING_MODE=openai`（当前无 key，未验证）。
+6. **`build_graph(retriever=None)` 时不检索**：单元测试因此不依赖 Milvus/索引文件，只有集成测试与 runner 走真实检索。
+7. **Windows 测试噪音**：milvus-lite 退出时向已关闭日志流写日志，测试环境用 `logging.raiseExceptions=False` 屏蔽回溯。
+
+### 5.4 遗留问题
+
+1. 评测只衡量"条款是否命中"，**未评估答案正确性**；端到端评测放阶段八。
+2. HashEmbedder 无语义能力，同义词查询（"生产" vs "prod"）靠 BM25 兜底；语义效果需真实 embedding 后复评。
+3. **standalone Milvus（compose `--profile milvus`）未实测**，当前只有 Lite 验证；切换前需重新 ingest（集合维度与 URI 都会变）。
+4. 语料仅 12 篇 / 81 chunk，规模小，未做召回性能压测。
+5. 检索结果目前只进 `knowledge`，**还没有被 finalize 引用到最终答案**，也没有写进 `policy_report`（阶段六处理 cited_chunks）。
+6. 知识库无增量更新机制：改文档后需重跑 `scripts/ingest_kb.py`（upsert 幂等，但删除条款不会自动清理旧向量）。
+
+### 5.5 建议的人工验收动作
+
+1. 浏览 `knowledge/` 四类规范，确认条款内容与实际业务口径一致（尤其配额 16 核 32G、窗口 10:00–18:00、prod 必须回滚）。
+2. 读 [splitter.py](app/rag/splitter.py) 与 [hybrid.py](app/rag/hybrid.py)：切分规则与 RRF + 加权策略。
+3. 跑 `python scripts/ingest_kb.py` 两次，确认 `vectors` 数量不变（幂等）。
+4. 跑 `python scripts/eval_retrieval.py`，看 25 条查询的命中情况；有不满意的条目可直接改 `evals/retrieval_queries.json` 或对应语料。
+5. 读 [milvus_store.py](app/rag/milvus_store.py)：确认 load / upsert / 降级处理符合预期。
+
+---
+
+## 6. 阶段五执行记录（2026-12-12）
+
+### 6.1 任务完成情况
+
+| # | 任务 | 文件 | 状态 |
+|---|---|---|---|
+| 1 | 工具契约（10 个入参模型、错误码、信封） | `app/mcp/schemas.py`、`app/mcp/client/schemas.py` | ✅ |
+| 2 | 服务端会话提供者（可注入，测试复用测试库） | `app/mcp/server/database.py` | ✅ |
+| 3 | `guard`：参数校验/身份/越权/幂等/审计/异常包装 | `app/mcp/server/guard.py` | ✅ |
+| 4 | 资源工具 3 个 | `app/mcp/server/tools/resource.py` | ✅ |
+| 5 | 权限工具 3 个 | `app/mcp/server/tools/permission.py` | ✅ |
+| 6 | 部署工具 3 个 | `app/mcp/server/tools/deploy.py` | ✅ |
+| 7 | 审计工具 1 个 | `app/mcp/server/tools/audit.py` | ✅ |
+| 8 | FastMCP 装配 + Bearer 令牌中间件 | `app/mcp/server/app.py` | ✅ |
+| 9 | 客户端会话管理（streamable-http、重连、信封解析） | `app/mcp/client/manager.py` | ✅ |
+| 10 | `gather` 由桩改为真实只读工具取证 | `app/agent/nodes/context.py`、`app/agent/graph.py`、`app/agent/runner.py` | ✅ |
+| 11 | 仓储小扩展（资源规格过滤、按项目集查部署） | `app/db/repositories/{resources,deployments}.py` | ✅ |
+| 12 | compose 增加 `mcp-server`，api 指向容器内地址 | `docker-compose.yml`、`.env.example` | 🟡 compose 未构建验证 |
+
+### 6.2 验收结果（真实输出）
+
+| 验收项 | 结果 |
+|---|---|
+| `pytest -q` | **110 passed**（27.38s）；阶段四为 83，新增 27 个用例 |
+| `pytest tests/unit -q` | **70 passed**（含契约、能力规则、gather 单测） |
+| `pytest tests/integration/test_mcp_tools.py -q` | **14 passed**（内存 MCP 会话） |
+| `pytest tests/integration/test_mcp_protocol.py -q` | **1 passed**（真实 streamable-http，端口由系统分配） |
+| `ruff check .` / `mypy app` | 全部通过（87 个源文件） |
+| 独立进程冒烟 `uvicorn app.mcp.server.app:create_http_app --factory --port 8001` | `tools: 10`，工具名与契约完全一致；`check_quota` 返回 proj-c vm `limit 32/64/16`、`used 8/32/1`、`fits true` |
+| 无令牌访问 `/mcp` | HTTP **401**（Bearer 校验生效） |
+| Agent 真实取证（任务 b778e2ab…，proj-c 生产部署） | `interrupt={'type':'approval','risk_level':3}`；`tool_context.checks.query_deployment` 命中 `order-service/prod`，`current_version=v1.4.1`、`available_versions=["v1.4.0","v1.4.1"]` |
+| 绕过审批直接部署 | `trigger_deploy` 返回 `CHANGE_NOT_APPROVED`（details.status=pending_approval） |
+| 同幂等键重复写 | 第二次 `meta.replayed=true`，资源仍为 3 台（种子 2 + 1），`audit_logs` 仅 1 条 |
+| 伪造 actor / 非成员 project_id | `PERMISSION_DENIED`；不存在的 actor → `NOT_FOUND` |
+
+### 6.3 偏差与决策（需要你知晓）
+
+1. **幂等台账复用 `audit_logs`**，不新增表：写工具成功后同事务写 `action='mcp.<tool>'` + `detail.idempotency_key` + `detail.result`，重放直接返回首次结果；同键用 `pg_advisory_xact_lock` 串行化。原因：设计稿提到的 `resource_allocations.idem_key` 从未存在，而阶段五改表会牵动已验收的 13 张表结构。阶段六的 `executions` 台账照旧落地，两者可交叉核对。
+2. **`create_change_request` 增加必填 `task_id`**：`op_requests.task_id` 是非空外键，变更单必须挂在一次任务下；工具内还会校验任务归属，防冒用。
+3. **变更单即 `op_requests`**（`type=deploy`、`pending_approval`），`change_id` 就是该行主键，阶段六审批流直接消费，不另造实体。
+4. **`trigger_deploy` 同步完成**：置 `deployments.status='success'`、更新当前版本、把变更单置 `succeeded`+`executed_at`；返回 `status:"success"`。模拟系统没有异步执行器，同步完成让"审批→部署→回读"一次可验证，并天然阻止同一变更单二次部署。
+5. **能力模型显式化**：`ROLE_CAPABILITIES`（角色隐含能力）+ `permissions` 表追加 + `CODE_MIN_ROLE` 越级拦截（如 maintainer 即使被显式授予 `perm.grant` 也不能再往下授）。
+6. **资源分配增加环境过滤**：按 `spec.zone` 的 `stg/prd` 前缀筛选。这是实测发现的真实缺陷——原实现会让 staging 项目领走 `k8s-prd-0001`。
+7. **`query_operation_history` 入参改用 `created_from`/`created_to`**：`from` 是 Python 关键字。
+8. **`gather` 在项目未识别时整段跳过**：没有 `project_id` 就不发起任何 MCP 调用，避免拿错项目取证。
+
+### 6.4 遗留问题
+
+1. `create_change_request` 依赖任务上下文（需 `task_id`），不能脱离工作流单独登记变更单。
+2. `trigger_deploy` 未模拟 `deploying` 中间态与部署失败分支；`DEPLOY_IN_PROGRESS` 只在库中已存在 deploying 时触发（当前无写入方）。
+3. `gather` 的权限分支靠"用户名 → 成员列表"解析目标用户；同名或非成员时只记 `TARGET_NOT_MEMBER`，不做模糊匹配。
+4. MCP 服务无请求体上限之外的限流与并发保护（FastMCP 默认 4MB），生产需在网关层补。
+5. `docker compose` 的 `mcp-server` 镜像**未构建验证**，与 api 镜像一起留到阶段八。
+6. 服务端连接池没有注册优雅关闭钩子（测试里显式 `shutdown()`），容器退出时靠进程结束回收。
+7. 权限码清单目前为常量（`resource.request/resource.access/deploy.request/deploy.trigger/perm.grant`），未与知识库条款自动对齐。
+
+### 6.5 建议的人工验收动作
+
+1. 读 [app/mcp/schemas.py](app/mcp/schemas.py)：确认 10 个入参模型与错误码表，这是两端唯一契约。
+2. 读 [app/mcp/server/guard.py](app/mcp/server/guard.py)：确认"参数校验 → actor 查库 → 项目成员 → 能力/越级 → 幂等锁 → 审计"的顺序。
+3. 读 [app/mcp/server/tools/deploy.py](app/mcp/server/tools/deploy.py)：确认 `trigger_deploy` 的 `CHANGE_NOT_APPROVED` 门禁与变更单消费逻辑。
+4. 本地复跑：`docker compose up -d postgres redis` → `pytest -q`（应 110 passed）→ 起 MCP 服务 → `pytest tests/integration/test_mcp_protocol.py -q`。
+5. 起 MCP 服务后用 `curl -X POST http://127.0.0.1:8001/mcp` 验证 401；再用测试里的客户端方式 `list_tools()` 看是否 10 个。
+6. 查库：`select action, target_type, detail->>'idempotency_key' from audit_logs order by id desc limit 5;`
+
+### 6.6 验收结果（2026-12-12，用户授权自验收）
+
+验收方式：独立 uvicorn 进程（`app.mcp.server.app:create_http_app`，127.0.0.1:8001）+ 真实 streamable-http 客户端，不使用测试桩。
+
+| 验收项 | 真实输出 |
+|---|---|
+| 工具数量 | `list_tools = 10` |
+| 写工具副作用 | `create_resource_request` 后 proj-a vm `allocated=3`（种子 2 + 1） |
+| 同键重放 | 重放后 `allocated=3`、`audit_logs` 仅 **1** 条（`detail->>'idempotency_key'` 命中） |
+| 非成员越权 | `query_project_members(actor=carol, proj-b)` → `PERMISSION_DENIED` |
+| 伪造 actor | `query_resource(actor=9999)` → `NOT_FOUND` |
+| 变更单 | `CHG-20261212-0001`，`risk_hint=3` |
+| 未审批部署 | `trigger_deploy` → `CHANGE_NOT_APPROVED`，details `{change_id:1, status:"pending_approval"}` |
+| 传输层鉴权 | 无 Authorization 的 `POST /mcp` → HTTP 401 `{"code":"UNAUTHORIZED"}` |
+| 回归 | `pytest -q` **110 passed**；`ruff check .`、`mypy app`（87 源文件）通过 |
+
+结论：阶段五功能与设计一致，可进入阶段六。
+
+---
+
+## 7. 阶段六执行记录（2026-12-12）
+
+### 7.1 任务完成情况
+
+| # | 任务 | 文件 | 状态 |
+|---|---|---|---|
+| 1 | 确定性策略引擎：6 条规则 + 风险分级 + fail-closed 聚合（纯函数） | `app/services/policy_engine.py` | ✅ |
+| 2 | 流程仓储：申请单/审批单/执行台账/任务事件 + 每日单号与重复申请查询 | `app/db/repositories/workflow.py` | ✅ |
+| 3 | 流程服务：取证→判定→建单→审批决策 CAS→执行台账→超时过期 | `app/services/workflow_service.py` | ✅ |
+| 4 | 任务状态落库（tasks.status/pending/result/error + task_events） | `app/services/task_service.py` | ✅ |
+| 5 | 改写 decide/request/approve 节点（注入会话，interrupt 前只读） | `app/agent/nodes/decision.py` | ✅ |
+| 6 | 改写 execute/verify：真实 MCP 调用、执行前策略复核与审批断言、幂等台账、回读校验 | `app/agent/nodes/execution.py` | ✅ |
+| 7 | 图与运行入口支持会话注入；恢复前校验任务状态 | `app/agent/graph.py`、`app/agent/runner.py` | ✅ |
+| 8 | 任务/申请/审批 API（含 202 + BackgroundTasks、重复审批 409） | `app/api/v1/tasks.py`、`requests.py`、`approvals.py`、`app/schemas/workflow.py` | ✅ |
+| 9 | 审批超时脚本（置 expired + 可选恢复工作流） | `scripts/expire_approvals.py` | ✅ |
+| 10 | Windows 事件循环兜底（Proactor → 独立 Selector 循环） | `app/core/compat.py` | ✅ |
+| 11 | 业务时区配置与依赖补齐 | `app/core/config.py`、`.env.example`、`pyproject.toml` | ✅ |
+| 12 | 测试：策略单测、路由单测、审批/幂等/超时集成测试、调整受影响的图测试 | `tests/unit/test_policy_engine.py`、`test_graph_flow.py`、`tests/integration/test_graph_approval.py`、`test_approval_api.py`、`test_graph_checkpointer.py`、`tests/conftest.py` | ✅ |
+
+### 7.2 验收结果（真实输出）
+
+环境：`docker compose ps` → postgres/redis 均 healthy；API `uvicorn app.main:create_app --factory --port 8000`；MCP `uvicorn app.mcp.server.app:create_http_app --factory --port 8001`。
+
+| 验收项 | 真实输出 |
+|---|---|
+| 提交需求 | `POST /api/v1/tasks`（X-User-Id=2，proj-a 资源申请）→ 202 `status=queued` |
+| 策略判定 | `GET /tasks/{id}` → `waiting_approval`，`pending.risk_level=2`，`REQ-20261212-0001`，`approval_id=1`，`expires_at` +24h |
+| 审批前无副作用 | `GET /tasks/{id}/executions` → `total=0`；申请单 `pending_approval` |
+| 越权审批 | developer(carol) approve → **403** `APPROVER_NOT_ALLOWED`（required_role=maintainer） |
+| 审批通过 | owner(alice) approve → 200 `status=approved`，`resumed=true` |
+| 执行与回读 | 任务 `succeeded`，`verified=true`；`executions` 1 条 `create_resource_request/succeeded/attempt=1`；MCP 侧 `vm-stg-0004` 已分配；申请单 `succeeded`（`approved_at`/`executed_at` 均已写） |
+| 重复审批 | 再次 approve → **409** `APPROVAL_ALREADY_DECIDED`，`executions` 仍为 1 |
+| 审批超时 | 回拨 `expires_at` → `python scripts/expire_approvals.py --resume`：`expired approvals: 1`，任务 `failed/APPROVAL_TIMEOUT`，`executions total=0`，申请单 `expired` |
+| 引用条款 | `policy.cited_chunks=["RS-001#3.2","RS-003#10.1","DC-001#4.2"]` |
+| 回归测试 | `pytest -q` → **148 passed**（32.26s）；`ruff check .` → All checks passed；`mypy app` → Success（**95** source files） |
+
+集成测试覆盖（`tests/integration/`）：
+- `test_graph_approval.py`：审批前无 executions、通过后真实分配资源、viewer 被 deny 且零副作用（任务 `failed/ROLE_NOT_ALLOWED`）、恢复两次只执行一次（第二次 `ConflictError`）、prod 缺 rollback 被 deny（`ROLLBACK_REQUIRED`）、周六窗口外被 deny（`OUT_OF_CHANGE_WINDOW`）、拒绝后不执行且未写 permissions、超时置 expired 并收尾为 `APPROVAL_TIMEOUT`。
+- `test_approval_api.py`：202→waiting_approval、403/200/409、拒绝收尾、申请记录按项目成员过滤、`client_request_id` 幂等。
+- `test_graph_checkpointer.py`：换图实例后按 `thread_id` 续跑成功。
+
+### 7.3 偏差与决策（需要你知晓）
+
+1. **main.md 的七项检查落成"六条规则 + 输出层风险分级"**：风险等级与审批要求不作为独立规则，而是 `evaluate()` 的聚合输出（映射表见 `docs/workflow.md` §12.1）。
+2. **授权只能由 owner 发起**：沿用阶段五 `guard` 的能力模型（maintainer 不具备 `perm.grant`，且"不能把权限授得比自己高"），因此权限申请演示使用 alice(owner)；maintainer 发起会被 `ROLE_NOT_ALLOWED` 拒绝。
+3. **`TARGET_ROLE_TOO_LOW` 降为提示**：规范只禁止越级授予，不禁止给低角色追加权限码，避免把"给 developer 开 deploy.trigger"这类正常申请一刀切拒绝。
+4. **审批粒度＝整单**：同一任务的全部审批单同进同退，对任一条决策即整单生效，不支持部分通过（未在规范中要求）。
+5. **并发控制用 Postgres**：`pg_advisory_xact_lock` 串行化同幂等键步骤 + `executions.idempotency_key` 唯一索引；Redis 分布式锁与幂等键按计划留到阶段七。
+6. **新增任务 API**：main.md §4.1 要求"提交需求/查询状态/审批"，阶段三只做了 runner。本阶段补齐 `POST /tasks`（BackgroundTasks 触发），阶段七只替换触发方式。
+7. **Windows Proactor 兜底**：uvicorn 自建 Proactor 循环导致 psycopg 异步 checkpointer 报 `InterfaceError`。新增 `run_with_compatible_loop`，在检测到 Proactor 时把整段工作流放到独立 Selector 循环执行（实测通过）；Linux/Docker 不触发该分支。
+8. **测试结构调整（未悄悄改断言）**：`tests/unit/test_graph_flow.py` 原为"图端到端 + 桩策略"，策略替换后其前提不成立，改为**条件边路由单测**；端到端行为迁到 `tests/integration/test_graph_approval.py` 与 `test_approval_api.py`，并把 `test_graph_checkpointer.py` 改为种子数据 + 内存 MCP。
+9. **新增依赖 `tzdata`**：变更窗口按业务时区（`BUSINESS_TIMEZONE=Asia/Shanghai`）判定，Windows 无系统 tzdata。
+
+### 7.4 遗留问题
+
+1. **Milvus Lite 单进程锁**：API 与脚本同时运行时，脚本的 RAG 会降级（日志 `rag.vector_store_unavailable`），不影响审批过期与恢复；阶段八统一 compose 部署后可消除。
+2. **无"部分通过/转交/加签"**：审批只有 approve/reject，且整单生效。
+3. **重复申请判定较严**：同项目 + 同类型 + 同 payload_hash 在 24h 内只要存在未终结单据即拒绝（含不同申请人）；未做"撤销后立即重提"的例外。
+4. **执行失败后的重试**：部分成功会把申请单置为 `succeeded`，而 `assert_executable` 要求全部 `approved`，因此整单重试需重新提交需求（当前设计的 fail-closed 取舍）。
+5. **任务级并发**：同一任务被并发触发时，副作用由 MCP 幂等键与台账唯一键兜底，尚无任务级互斥（阶段七 Redis 锁）。
+6. **审计查询接口**仍缺（计划阶段八与 Langfuse 一起补）。
+7. **`allow` 分支不可达**：三类业务规范都要求人工审批，保留代码但当前无场景。
+
+### 7.5 建议的人工验收动作
+1. 读 `app/services/policy_engine.py`：六条规则的输入/输出、`evaluate()` 的 fail-closed 聚合、风险分级。
+2. 读 `app/services/workflow_service.py`：`create_requests` 的幂等、`decide_task` 的 CAS 与冲突、`claim_step/finish_step` 的台账、`assert_executable` 的前置断言。
+3. 读 `app/agent/nodes/decision.py`：`approve` 在 `interrupt()` 之前只读、之后写决策。
+4. 读 `app/api/v1/approvals.py`：403/409 的判定顺序（资格→自审→状态→过期）。
+5. 本地复跑（两个终端）：`uvicorn app.mcp.server.app:create_http_app --factory --port 8001`、`uvicorn app.main:create_app --factory --port 8000`；然后 `POST /api/v1/tasks` → `GET /approvals` → `POST /approvals/{id}/approve` → `GET /tasks/{id}`。
+6. `python scripts/expire_approvals.py --resume`（可先把某条 pending 的 `expires_at` 改成过去时间）。
+7. `pytest -q`、`ruff check .`、`mypy app`。
+
+### 7.6 验收结果（2026-12-12，用户授权自验收）
+
+| 验收项 | 真实输出 |
+|---|---|
+| 回归 | `pytest -q` → **148 passed**（32.26s）；`pytest -q -m "not integration"` → 103 passed；`ruff check .` → All checks passed；`mypy app` → Success（95 源文件） |
+| 真实闭环 | `POST /api/v1/tasks` → 202；`waiting_approval`（risk 2，`REQ-20261212-0001`）→ developer 审批 403 → owner 审批 200 → 任务 `succeeded`/`verified=true`，`executions` 1 条（`attempt=1`），MCP 侧 `vm-stg-0004` 已分配 |
+| 重复审批 | 再次 approve → 409 `APPROVAL_ALREADY_DECIDED`，`executions` 仍为 1 |
+| 审批超时 | `scripts/expire_approvals.py --resume` → `expired approvals: 1`，任务 `failed/APPROVAL_TIMEOUT`，`executions total=0`，申请单 `expired` |
+| 结论 | 阶段六与设计一致，可进入阶段七 |
+
+---
+
+## 8. 阶段七执行记录（2026-12-12）
+
+### 8.1 任务完成情况
+
+| # | 任务 | 文件 | 状态 |
+|---|---|---|---|
+| 1 | Celery 应用（broker/backend 复用 Redis、队列、acks_late、beat 计划） | `app/worker/celery_app.py` | ✅ |
+| 2 | Celery 任务：`run_workflow`（首次+恢复共用）、`expire_approvals` | `app/worker/tasks.py` | ✅ |
+| 3 | 触发方式收口：inline（BackgroundTasks）/ celery（worker），broker 不可用返回 503 | `app/services/task_dispatch.py` | ✅ |
+| 4 | Redis 任务级分布式锁（token + Lua 释放，故障降级） | `app/services/lock_service.py`、`app/core/redis.py` | ✅ |
+| 5 | Redis 只读缓存（项目/成员，含 `X-Cache` 头与失效） | `app/services/cache_service.py`、`app/api/v1/catalog.py`、`app/api/v1/admin.py` | ✅ |
+| 6 | 提交幂等：Redis 快路径 + 数据库唯一约束兜底 | `app/services/idempotency_service.py`、`app/api/v1/tasks.py` | ✅ |
+| 7 | 任务锁接入工作流入口 | `app/agent/runner.py` | ✅ |
+| 8 | 配置与依赖（`TASK_TRIGGER`、锁/缓存/幂等 TTL、celery[redis]、tzdata） | `app/core/config.py`、`.env.example`、`pyproject.toml` | ✅ |
+| 9 | 测试：调度/锁/幂等单测 + Celery eager、缓存、锁、beat 集成测试；Redis 前缀隔离 | `tests/unit/test_task_dispatch.py`、`tests/integration/test_redis_celery.py`、`tests/conftest.py` | ✅ |
+
+### 8.2 验收结果（真实输出）
+
+真实进程：`uvicorn app.main:create_app --factory --port 8000`（`TASK_TRIGGER=celery`）、`uvicorn app.mcp.server.app:create_http_app --factory --port 8001`、`celery -A app.worker.celery_app:celery_app worker --pool=solo`、`celery ... beat`（`APPROVAL_SCAN_SECONDS=30` 加速）。
+
+| 验收项 | 真实输出 |
+|---|---|
+| worker 注册任务 | 启动日志 `[tasks] . app.worker.tasks.expire_approvals / . app.worker.tasks.run_workflow`，队列 `opspilot` |
+| 提交即返回 | `POST /api/v1/tasks` → **202**，耗时 **10–25ms**（inline 模式为 660ms）；日志 `"tool": "celery"` |
+| 由 worker 执行 | API 进程日志中 `agent.decide` / `agent.finalize` 计数均为 **0**，任务仍从 `queued` → `waiting_approval`（risk 2，`REQ-20261212-0001`） |
+| 审批后 worker 恢复 | `POST /approvals/{id}/approve` 200 → 10s 内任务 `succeeded`、`verified=true` |
+| 重复审批 | 再次 approve → **409** `APPROVAL_ALREADY_DECIDED` |
+| beat 超时扫描 | beat 日志每 30s `Scheduler: Sending due task expire-approvals`；回拨 `expires_at` 后 30s 内审批 `expired`、任务 `failed/APPROVAL_TIMEOUT`、`executions total=0` |
+| 提交幂等 | 同一 `client_request_id` 两次提交返回同一 `task_id`（第二次命中 Redis `opspilot:idem:client_request:*`），`tasks` 表仅 1 行 |
+| 只读缓存 | `GET /projects/1/members` → `X-Cache: miss`，第二次 `hit`；`POST /admin/seed` 后再请求回到 `miss` |
+| Redis 键实证 | `opspilot:cache:members:1`、`opspilot:cache:project:1`、`opspilot:idem:client_request:smoke-celery-0002` 均存在 |
+| 任务锁 | 预先占用 `opspilot:lock:task:{id}` 后 `run_task` → `ConflictError` `TASK_LOCKED`（409），任务状态不变 |
+| 回归 | `pytest -q` → **162 passed**（35s）；`ruff check .` → All checks passed；`mypy app` → Success（**102** 源文件） |
+
+### 8.3 偏差与决策（需要你知晓）
+
+1. **锁的层次**：任务级互斥用 Redis（`lock:task:*`），执行步骤级仍用 Postgres 事务级 advisory lock + `executions` 唯一键，两层职责不重叠。
+2. **Redis 故障降级**：锁不可用 → 记 warning 后放行（DB 状态机与幂等键仍兜底）；缓存不可用 → 直查 DB；幂等键不可用 → 回落到唯一约束。保证 Redis 抖动不会阻断主流程。
+3. **broker 不可用不降级**：`TASK_TRIGGER=celery` 且 `.delay()` 失败时返回 **503 `BROKER_UNAVAILABLE`**，避免"接口 202 但任务其实没进队列"。
+4. **Windows worker 必须 `--pool=solo`**；Docker/Linux 可用 prefork（阶段八 compose 用 `-c 2`）。
+5. **beat 间隔可配**：`APPROVAL_SCAN_SECONDS` 默认 300s，验收时用 30s 加速；最小值限制 30s。
+6. **测试与开发数据隔离**：测试配置使用 `redis_key_prefix=opspilot-test`，`clean_db` 同时清理该前缀，避免测试键写到本地开发 Redis。
+7. **Celery 任务导入**：`Celery(include=["app.worker.tasks"])`，否则 worker 启动后任务未注册（首次冒烟实际踩到，已修复并验证）。
+
+### 8.4 遗留问题
+
+1. **未做"杀 worker 中途重投"的自动化演练**：幂等保证目前由「恢复两次只执行一次」与 MCP 同键重放测试覆盖，进程级演练留到阶段八。
+2. **compose 的 worker/beat 服务未加**：按计划与阶段八"完整部署"一起补（api/worker/beat/mcp + `--profile milvus`）。
+3. **Celery 结果后端只用于排障**，未对外暴露任务结果查询接口（业务状态以 `tasks`/`executions` 为准）。
+4. **缓存只覆盖项目与成员**；配额与资源是高频变化数据，刻意不缓存（避免策略拿到过期余量）。
+
+### 8.5 建议的人工验收动作
+
+1. 读 `app/worker/celery_app.py` 与 `app/worker/tasks.py`：队列、acks_late、beat 计划、`asyncio.run` 边界。
+2. 读 `app/services/task_dispatch.py`：两种触发方式与 503 语义。
+3. 读 `app/services/lock_service.py`、`app/core/redis.py::release_lock`：token + Lua 释放。
+4. 读 `app/services/cache_service.py` 与 `catalog.py`：缓存命中的 `X-Cache` 头、seed/reset 失效。
+5. 复跑（四个终端）：postgres/redis → MCP 8001 → API 8000（`TASK_TRIGGER=celery`）→ `celery worker --pool=solo` → `celery beat`；然后提交需求、审批、观察 worker 日志。
+6. `pytest -q`、`ruff check .`、`mypy app`。
+
+### 8.6 验收结果（2026-12-12，用户授权自验收）
+
+| 验收项 | 真实输出 |
+|---|---|
+| 回归 | `pytest -q` → **162 passed**（36s）；`ruff check .` → All checks passed；`mypy app` → Success（102 源文件） |
+| 提交即返回 | `POST /api/v1/tasks` → 202，10–25ms，日志 `"tool": "celery"` |
+| 由 worker 执行 | API 日志 `agent.decide` / `agent.finalize` 计数为 **0**，任务仍推进到 `waiting_approval` |
+| 审批恢复 | approve 200 → 10s 内 `succeeded`/`verified=true`；重复 approve → 409 |
+| beat 超时 | 每 30s 触发；回拨过期后审批 `expired`、任务 `failed/APPROVAL_TIMEOUT`、`executions=0` |
+| Redis 实证 | `opspilot:idem:client_request:*`、`opspilot:cache:project:1`、`opspilot:cache:members:1` 存在；预占任务锁后 `TASK_LOCKED`（409） |
+| 结论 | 阶段七与设计一致，可进入阶段八 |
+
+---
+
+## 9. 后续阶段计划
+
+八个阶段均已执行完毕，按 main.md 第十节等待人工验收。阶段记录见 §2–§8、§10。
+
+---
+
+## 10. 阶段八执行记录（2026-12-12）
+
+### 10.1 任务完成情况
+
+| # | 任务 | 文件 | 状态 |
+|---|---|---|---|
+| 1 | Langfuse 接入（回调注入 trace metadata、主动 flush、无 key 降级） | `app/observability/tracing.py`、`app/agent/runner.py` | ✅ |
+| 2 | 27 个端到端评测场景（资源/权限/部署/跨类型） | `evals/scenarios.json` | ✅ |
+| 3 | 离线评测脚本与指标报告（8 项指标） | `scripts/run_eval.py`、`evals/report.md` | ✅ |
+| 4 | 完整 Compose（api/mcp/worker/beat + `--profile milvus`，统一 anchor、健康检查） | `docker-compose.yml`、`docker/Dockerfile` | ✅ |
+| 5 | 端到端演示脚本（三条业务、审批、结果汇总、UTF-8 处理） | `scripts/demo.ps1` | ✅ |
+| 6 | 覆盖率测量与配置（`--cov`，term/html） | `pyproject.toml` | ✅ |
+| 7 | 新增集成测试：窗口内 staging 部署真实执行并回读版本 | `tests/integration/test_graph_approval.py` | ✅ |
+| 8 | 测试：观测降级、评测回归 | `tests/unit/test_observability.py`、`tests/unit/test_eval_suite.py` | ✅ |
+| 9 | 修复：权限回读在"幂等重放返回 skipped"时误判为失败 | `app/agent/nodes/execution.py` | ✅ |
+
+### 10.2 验收结果（真实输出）
+
+| 验收项 | 真实输出 |
+|---|---|
+| 全量测试 | `pytest -q` → **167 passed**（37s） |
+| 覆盖率 | `pytest -q --cov=app` → **TOTAL 84%**（policy_engine 92%、workflow_service 86%、task_service 92%、worker/tasks 100%） |
+| 静态检查 | `ruff check .` → All checks passed；`mypy app` → Success（**104** 源文件） |
+| 评测 | `python scripts/run_eval.py` → **27/27**，intent/project/draft_types/payload/missing_fields/decision/risk_level/blocking_code **全部 100%**，报告写入 `evals/report.md` |
+| 演示（inline 模式，实跑） | `scripts/demo.ps1 -SkipDeploy`：业务一资源申请 `succeeded`（`REQ-20261212-0006`，回读一致）、业务二权限申请 `succeeded`（`REQ-20261212-0007`，回读一致） |
+| 演示（含部署，实跑） | 业务三被策略拒绝：`OUT_OF_CHANGE_WINDOW`（当日为周六 18:35），脚本判定为预期拦截、退出码 0 |
+| 部署变更成功路径 | 集成测试 `test_staging_deploy_executes_inside_window`（冻结在周二 10:30）：审批通过后 `trigger_deploy` 执行，`deployments.current_version` 更新为 `v1.4.2`，`verified=true` |
+| Compose 校验 | `docker compose config --services` → postgres/redis/mcp-server/api/worker/beat；`--profile milvus` → 追加 etcd/minio/milvus |
+| Langfuse 降级 | 未配置 key 时 `build_observation` 返回空回调，`flush()` 空操作；SDK 初始化异常同样降级（单测覆盖） |
+
+### 10.3 偏差与决策（需要你知晓）
+
+1. **评测口径**：指标全部 100% 来自"规则 LLM + 场景化证据 + 冻结时间"，用于回归与可复现，**不代表线上大模型效果**；真实模型只做 smoke（无 key）。
+2. **演示的窗口外行为**：部署业务受工作日 10:00–18:00 与冻结期约束，窗口外演示会被拒绝；脚本把 `OUT_OF_CHANGE_WINDOW` 视为预期拦截而非失败，成功路径由冻结时钟的集成测试证明。
+3. **demo.ps1 编码**：Windows PowerShell 5 需要 UTF-8 **BOM** 才能正确解析中文，脚本内也显式按 UTF-8 解码响应体（服务端 `application/json` 无 charset）。
+4. **Compose 未实际 build/up**：本机 8000/8001 端口被本地验证进程占用且构建耗时，本轮只做 `docker compose config` 校验；全栈启动需在干净环境执行一次（已列为遗留）。
+5. **覆盖率**：整体 84% 达标；`task_dispatch`（59%）、`cache_service`（64%）偏低的部分是 Redis 故障降级分支，未强补测试。
+6. **新增依赖**：`langchain`（Langfuse 官方回调要求）、`langfuse`、`pytest-cov`（dev）。
+
+### 10.4 遗留问题
+
+1. **Compose 全栈未实际 `up`**：需在干净机器执行 `docker compose up -d --build` 验证镜像构建、迁移与三进程联通。
+2. **真实 LLM 与 Langfuse 云端 Trace 未验证**（无 key），仅验证降级路径与回调注入逻辑。
+3. **Milvus profile 未实测**：首次启动依赖 etcd/minio 健康检查（`start_period: 90s`），未在本机跑通。
+4. **权限"部分授权"回读**：当前按"全部 code 已 granted 或 skipped"判定，混合结果场景未覆盖。
+5. **覆盖率未接入 CI 门槛**（仅提供命令与配置）。
+
+### 10.5 建议的人工验收动作
+
+1. 读 `app/observability/tracing.py` 与 `runner.py` 的 `callbacks/metadata/flush`。
+2. 跑 `python scripts/run_eval.py`，查看 `evals/report.md` 的 8 项指标与未通过场景表。
+3. `docker compose config` 检查服务与锚点；有条件时 `docker compose up -d --build` 后执行迁移、种子与 `demo.ps1`。
+4. 跑 `scripts/demo.ps1`（默认含部署，观察窗口外拦截；或 `-SkipDeploy`）。
+5. `pytest -q --cov=app --cov-report=term-missing` 查看覆盖率明细。
+6. 阅读 `README.md` 新增的「异步任务、观测与评测」「部署与演示」两节。
+
+---
+
+## 11. 已确认决策（2026-12-12）
+
+| # | 决策项 | 结论 |
+|---|---|---|
+| 1 | Milvus 形态 | Milvus Lite 默认（单文件、零额外容器）；compose 保留 `--profile milvus` 起 standalone 用于演示，仅切换 `MILVUS_URI` |
+| 2 | Langfuse 形态 | 云端免费版；无 key 自动降级 Noop，不影响主流程与测试 |
+| 3 | LLM 口径 | 测试与评测统一 `LLM_MODE=rule`（确定性），真实模型仅做 smoke；规则实现兼作线上降级路径 |
+
+待补（阶段三前）：真实 LLM 的 `base_url` / `api_key` / `model`；Embedding 供应商方案。
+
+## 12. 关键路径与防返工约定
+
+关键路径：阶段六（interrupt + 幂等）→ 阶段七（Celery 接入）。
+
+1. 阶段三即固化 `app/agent/runner.py::run(task_id, resume_value=None)`；阶段三~六由 BackgroundTasks 触发，阶段七只替换触发方式。
+2. MCP 工具出入参 schema 在阶段五一次性定稿，阶段六只消费不改。
+3. `op_requests.payload` 三类结构在阶段二定稿，阶段六不再扩字段。
+4. 所有"当前时间"走 `app/core/clock.py`，规则与测试不直接调用 `datetime.now()`（阶段一已落地并有用例）。
+
+## 13. 明确不做
+
+前端页面、SSE/WebSocket 流式、双人复核、真实 K8s/云厂商、SSO/JWT、多租户、组织架构树、审批流程编排、LLM 重排、checkpoint 长期归档、K8s 部署清单、CI 流水线。
+
+## 14. 每阶段汇报格式
+
+按 main.md 第七节：① 完成情况 ② 文件修改清单 ③ 核心设计说明 ④ 测试情况（命令、用例数、真实结果） ⑤ 遗留问题 ⑥ 下一阶段计划 ⑦ 人工验收清单。汇报后停止，等待确认。
+
+---
+
+## 15. 交付后全量质量校验（2026-12-12）
+
+用户要求对全部代码做质量与功能校验并产出技术讲解文档，执行结果如下。
+
+### 15.1 校验手段与结果
+
+| 检查项 | 命令 | 结果 |
+|---|---|---|
+| 语法/风格 | `ruff check .` | All checks passed |
+| 类型 | `mypy app` | Success（104 源文件） |
+| 依赖 | `pip check` | No broken requirements |
+| 编译 | `python -m compileall app scripts` | 无错误 |
+| 导入 | 遍历 `app.*`（103 模块） | 0 失败 |
+| 测试 | `pytest -q` | **168 passed** |
+| 覆盖率 | `pytest -q --cov=app` | **83%**（policy_engine 92%、workflow_service 86%、worker/celery_app 100%） |
+| Compose | `docker compose config --quiet` | 通过（含 milvus profile） |
+| 评测 | `scripts/run_eval.py` | 27/27，8 项指标 100% |
+
+### 15.2 发现并修复的问题
+
+| # | 问题 | 影响 | 修复 |
+|---|---|---|---|
+| 1 | Docker 镜像只 COPY `pyproject/README/app` | README 中容器内迁移/种子/索引命令不可用，RAG 缺知识库 | [Dockerfile](../docker/Dockerfile) 补齐 `alembic.ini`/`migrations`/`scripts`/`knowledge`；新增 [.dockerignore](../.dockerignore) |
+| 2 | celery broker 不可用时任务永久 `queued`，幂等键使重试无法恢复 | 僵尸任务、状态误导 | `create_task`/`clarify`/`approve` 捕获 `ServiceUnavailableError` → 任务落 `failed/BROKER_UNAVAILABLE|RESUME_ERROR`；新增集成测试 |
+| 3 | `check_quota` 未按 `count` 折算 | 预检与写接口口径不一致 | [resource.py](../app/mcp/server/tools/resource.py) 统一"单机规格 × 数量"；补测试断言 |
+| 4 | 权限回读在幂等重放（`skipped`）时误判失败 | `verified=false` 误报 | 阶段八已修（`execution.py`），本轮复核仍生效 |
+
+### 15.3 交付文档
+
+- 新增 [docs/technical-guide.md](technical-guide.md)：架构、模块职责、选型依据、业务流程实现路径、重点功能方案、部署运行注意事项、校验结论与已知限制。
+- README 部署步骤补充 `scripts/ingest_kb.py`，与镜像内容保持一致。
+
