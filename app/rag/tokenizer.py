@@ -13,7 +13,8 @@ import jieba
 jieba.setLogLevel(logging.WARNING)
 
 _MEANINGFUL_CHAR = re.compile(r"[0-9a-zA-Z\u4e00-\u9fff]")
-_CLAUSE_PATTERN = re.compile(r"\b(\d+\.\d+)\b")
+# 前后不能是数字或点：既支持中文直接相邻（"3.2规定"），也不会把 "v1.4.2" 截成 "1.4"
+_CLAUSE_PATTERN = re.compile(r"(?<![\d.])(\d+\.\d+)(?![\d.])")
 
 
 def tokenize(text: str) -> list[str]:

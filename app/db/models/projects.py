@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, String, UniqueConstraint, func
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, BigIntPrimaryKeyMixin, TimestampMixin
@@ -24,7 +32,11 @@ class ProjectMember(BigIntPrimaryKeyMixin, Base):
     """项目成员关系，决定可申请的资源上限与可授予的权限码。"""
 
     __tablename__ = "project_members"
-    __table_args__ = (UniqueConstraint("project_id", "user_id", name="uq_member_project_user"),)
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id", name="uq_member_project_user"),
+        # 热路径按 user_id 反查"我参与了哪些项目"，需要单列索引
+        Index("ix_project_members_user_id", "user_id"),
+    )
 
     project_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False

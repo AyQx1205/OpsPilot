@@ -1,7 +1,8 @@
 """审批接口：查询审批记录、审批通过/拒绝。
 
 并发与幂等：
-1. 读取审批单用 `SELECT ... FOR UPDATE` 锁行；
+1. 接口层先读取审批单做权限/过期预检，权威行锁在 `workflow_service.decide_task`
+   （按任务整单 `FOR UPDATE`，避免并发决策死锁或互相覆盖）；
 2. 只有 `pending` 才能被决策，重复处理返回 **409**；
 3. 决策写入后由 `BackgroundTasks` 恢复工作流（阶段七换成 Celery）。
 """
@@ -22,7 +23,7 @@ from app.core.errors import (
     NotFoundError,
     ServiceUnavailableError,
 )
-from app.db.models.enums import ApprovalStatus, RequestType
+from app.db.models.enums import ApprovalStatus
 from app.db.models.users import User
 from app.db.repositories.projects import MemberRepository
 from app.db.repositories.workflow import ApprovalRepository, OpRequestRepository
@@ -94,7 +95,7 @@ async def _decide(
     settings: Settings,
     user: User,
 ) -> ApprovalDecisionResult:
-    approval = await ApprovalRepository(session).get_for_update(approval_id)
+    approval = await ApprovalRepository(session).get(approval_id)
     if approval is None:
         raise NotFoundError(f"审批单 {approval_id} 不存在")
 
@@ -110,13 +111,9 @@ async def _decide(
             details={"required_role": approval.required_role.value},
         )
 
-    if (
-        decision == "approved"
-        and request.type == RequestType.PERMISSION
-        and request.applicant_id == user.id
-    ):
+    if decision == "approved" and request.applicant_id == user.id:
         raise ForbiddenError(
-            "审批人不得审批授予自己的权限", code="SELF_APPROVAL_FORBIDDEN"
+            "审批人不得审批自己的申请", code="SELF_APPROVAL_FORBIDDEN"
         )
 
     if approval.status != ApprovalStatus.PENDING:

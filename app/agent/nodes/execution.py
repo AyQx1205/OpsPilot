@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.agent.nodes.context import make_gather
 from app.agent.state import OpsState, StepResult
 from app.core.ids import idempotency_key as make_idempotency_key
 from app.db.models.enums import RequestStatus
@@ -285,10 +286,15 @@ def make_execute(factory: SessionFactory | None, settings: Any, tool_client: Any
                 },
             }
 
-        # 1) 执行前重新判定策略（期间配额可能已被占满），并断言审批状态
+        # 1) 执行前重新取证并判定策略（审批期间配额/部署状态可能变化），再断言审批
         try:
+            refreshed = await make_gather(tool_client)(state)
+            fresh_state = {
+                **state,
+                "tool_context": refreshed.get("tool_context") or {},
+            }
             async with wf.transaction(factory) as session:
-                fresh = await wf.evaluate_task(session, state=dict(state), settings=settings)
+                fresh = await wf.evaluate_task(session, state=fresh_state, settings=settings)
                 await wf.assert_executable(session, task_id=task_id, policy=fresh)
         except wf.ExecutionBlocked as exc:
             logger.warning(
@@ -463,6 +469,12 @@ def derive_status(state: OpsState) -> tuple[str, dict[str, Any] | None]:
         }
     if not step_results:
         return "failed", {"code": "NOTHING_EXECUTED", "message": "没有可执行的步骤"}
+    # 回读校验未通过时不得宣告成功（失败方向 fail-closed）
+    if state.get("verified") is False:
+        return "failed", {
+            "code": "VERIFY_FAILED",
+            "message": "执行结果回读校验未通过",
+        }
     return "succeeded", None
 
 

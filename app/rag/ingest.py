@@ -13,10 +13,10 @@ from pathlib import Path
 
 from app.core.config import Settings
 from app.rag.bm25_index import BM25Index
-from app.rag.embedder import build_embedder
+from app.rag.embedder import build_embedder, vector_collection_name
 from app.rag.loaders import load_documents
 from app.rag.milvus_store import MilvusStore
-from app.rag.retriever import BM25_FILENAME, PROJECT_ROOT
+from app.rag.retriever import PROJECT_ROOT, save_bm25_index
 from app.rag.splitter import split_documents
 
 logger = logging.getLogger(__name__)
@@ -50,8 +50,7 @@ async def ingest_knowledge(
         raise ValueError(f"知识库为空：{knowledge_root}")
 
     index = BM25Index.build(chunks)
-    bm25_path = data_root / BM25_FILENAME
-    index.save(bm25_path)
+    bm25_path = save_bm25_index(index, knowledge_root=knowledge_root, data_root=data_root)
 
     vectors = 0
     collection: str | None = None
@@ -59,7 +58,7 @@ async def ingest_knowledge(
         embedder = build_embedder(settings)
         store = MilvusStore(
             uri=settings.vector_db_uri,
-            collection=settings.vector_db_collection,
+            collection=vector_collection_name(settings.vector_db_collection, embedder),
             dim=embedder.dim,
         )
         try:
@@ -67,7 +66,15 @@ async def ingest_knowledge(
                 [f"{chunk.heading}\n{chunk.text}" for chunk in chunks]
             )
             await asyncio.to_thread(store.ensure_collection)
+            current_sources = {chunk.source for chunk in chunks}
+            existing_sources = await asyncio.to_thread(store.list_sources)
+            # 先删除当前文档的旧 chunk（条款可能被删改）与已删除文档的残留，再整体写入
+            stale_sources = existing_sources - current_sources
+            await asyncio.to_thread(
+                store.delete_by_sources, sorted(current_sources | stale_sources)
+            )
             vectors = await asyncio.to_thread(store.upsert, chunks, embeddings)
+            await asyncio.to_thread(store.flush)
             collection = store.collection
         finally:
             store.close()

@@ -5,7 +5,10 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from app.api.deps import get_principal
 from app.core.config import AppEnv, LLMMode, Settings, get_settings
+from app.core.errors import ForbiddenError, UnauthorizedError
+from app.core.security import ensure_admin_token, parse_principal
 
 BASE_ENV = {
     "database_url": "postgresql+asyncpg://opspilot:opspilot@127.0.0.1:5432/opspilot",
@@ -26,6 +29,9 @@ def test_defaults_applied() -> None:
     assert settings.approval_ttl_hours == 24
     assert settings.max_clarify_rounds == 2
     assert settings.langfuse_enabled is False
+    assert settings.allow_header_auth is True
+    # 声明层默认值为空（运行期可能被 .env 覆盖，测试以字段默认值为准）
+    assert Settings.model_fields["admin_token"].default == ""
 
 
 def test_missing_required_env_reports_variable_name(
@@ -73,3 +79,60 @@ def test_langfuse_enabled_only_when_both_keys_present() -> None:
     assert (
         build_settings(langfuse_public_key="pk", langfuse_secret_key="sk").langfuse_enabled is True
     )
+
+
+def test_admin_token_has_no_usable_default() -> None:
+    assert Settings.model_fields["admin_token"].default == ""
+    with pytest.raises(ForbiddenError):
+        ensure_admin_token("dev-admin-token", "")
+
+
+def test_admin_token_requires_exact_match() -> None:
+    ensure_admin_token("s3cret", "s3cret")
+
+    with pytest.raises(ForbiddenError):
+        ensure_admin_token("s3cret ", "s3cret")
+    with pytest.raises(ForbiddenError):
+        ensure_admin_token(None, "s3cret")
+
+
+def test_test_env_gets_deterministic_admin_token() -> None:
+    assert build_settings(app_env="test").admin_token == "dev-admin-token"
+
+
+def test_docker_requires_explicit_admin_token() -> None:
+    with pytest.raises(ValidationError, match="ADMIN_TOKEN"):
+        build_settings(app_env="docker", allow_header_auth=False)
+    with pytest.raises(ValidationError, match="ADMIN_TOKEN"):
+        build_settings(
+            app_env="docker", admin_token="dev-admin-token", allow_header_auth=False
+        )
+
+
+def test_docker_requires_explicit_header_auth_flag() -> None:
+    with pytest.raises(ValidationError, match="ALLOW_HEADER_AUTH"):
+        build_settings(app_env="docker", admin_token="strong-token")
+
+
+def test_docker_can_explicitly_opt_in_to_header_auth() -> None:
+    settings = build_settings(
+        app_env="docker", admin_token="strong-token", allow_header_auth=True
+    )
+
+    assert settings.allow_header_auth is True
+    assert settings.admin_token == "strong-token"
+
+
+def test_header_auth_can_be_disabled() -> None:
+    with pytest.raises(UnauthorizedError):
+        parse_principal("1", allow_header_auth=False)
+
+    assert parse_principal("1").user_id == 1
+
+
+def test_dependency_passes_header_auth_setting() -> None:
+    """FastAPI 依赖必须把配置开关传给解析函数，而不是永远放行。"""
+    with pytest.raises(UnauthorizedError):
+        get_principal(build_settings(allow_header_auth=False), "1")
+
+    assert get_principal(build_settings(), "1").user_id == 1

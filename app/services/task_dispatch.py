@@ -13,29 +13,55 @@ from typing import Any
 from fastapi import BackgroundTasks
 
 from app.agent.runner import resume_with_approval, resume_with_clarification, run_task
+from app.core import clock
 from app.core.compat import run_with_compatible_loop
 from app.core.config import Settings, TaskTrigger
-from app.core.errors import ServiceUnavailableError
-from app.db.models.enums import TaskStatus
+from app.core.errors import ConflictError, ServiceUnavailableError
+from app.db.models.enums import TaskEventType, TaskStatus
+from app.db.models.workflow import Task, TaskEvent
 from app.db.repositories.workflow import TaskRepository
 from app.db.session import Database
 
 logger = logging.getLogger(__name__)
 
+TERMINAL_STATUSES: tuple[TaskStatus, ...] = (
+    TaskStatus.SUCCEEDED,
+    TaskStatus.FAILED,
+    TaskStatus.CANCELLED,
+)
+
+
+def _is_task_locked(exc: BaseException) -> bool:
+    """锁冲突代表"有执行者正在跑"，不能据此把任务判为终态。"""
+    return isinstance(exc, ConflictError) and exc.code == "TASK_LOCKED"
+
 
 async def mark_task_failed(
     settings: Settings, task_id: str, code: str, message: str
 ) -> None:
-    """把任务置为 failed（幂等：已终态则跳过），供触发/恢复失败时兜底。"""
+    """把任务置为 failed（行锁 + 终态短路），并补 finished_at 与 ERROR 事件。"""
     database = Database(settings)
     try:
         async with database.session() as session:
-            task = await TaskRepository(session).get(uuid.UUID(task_id))
-            if task is None or task.status in (TaskStatus.SUCCEEDED, TaskStatus.FAILED):
+            task = await session.get(Task, uuid.UUID(task_id), with_for_update=True)
+            if task is None or task.status in TERMINAL_STATUSES:
                 return
+            now = clock.now()
             task.status = TaskStatus.FAILED
-            task.error_code = code
+            task.error_code = code[:64]
             task.error_message = message
+            task.pending = {}
+            task.finished_at = now
+            repository = TaskRepository(session)
+            session.add(
+                TaskEvent(
+                    task_id=task.id,
+                    seq=await repository.next_event_seq(task.id),
+                    node=task.current_node or "finalize",
+                    event_type=TaskEventType.ERROR,
+                    payload={"code": code, "message": message},
+                )
+            )
     except Exception:
         logger.exception(
             "dispatch.mark_failed_error", extra={"event": "task", "task_id": task_id}
@@ -47,7 +73,12 @@ async def mark_task_failed(
 async def run_inline(task_id: str, settings: Settings) -> None:
     try:
         await run_with_compatible_loop(lambda: run_task(task_id, settings=settings))
-    except Exception:
+    except Exception as exc:
+        if _is_task_locked(exc):
+            logger.warning(
+                "dispatch.run_locked", extra={"event": "task", "task_id": task_id}
+            )
+            return
         logger.exception("dispatch.run_failed", extra={"event": "task", "task_id": task_id})
         await mark_task_failed(settings, task_id, "WORKFLOW_ERROR", "工作流执行异常")
 
@@ -61,7 +92,12 @@ async def resume_inline(
                 task_id, decision, approver_id=approver_id, comment=comment, settings=settings
             )
         )
-    except Exception:
+    except Exception as exc:
+        if _is_task_locked(exc):
+            logger.warning(
+                "dispatch.resume_locked", extra={"event": "task", "task_id": task_id}
+            )
+            return
         logger.exception("dispatch.resume_failed", extra={"event": "task", "task_id": task_id})
         await mark_task_failed(settings, task_id, "RESUME_ERROR", "工作流恢复失败")
 
@@ -73,7 +109,12 @@ async def clarify_inline(
         await run_with_compatible_loop(
             lambda: resume_with_clarification(task_id, dict(values), settings=settings)
         )
-    except Exception:
+    except Exception as exc:
+        if _is_task_locked(exc):
+            logger.warning(
+                "dispatch.clarify_locked", extra={"event": "task", "task_id": task_id}
+            )
+            return
         logger.exception("dispatch.clarify_failed", extra={"event": "task", "task_id": task_id})
         await mark_task_failed(settings, task_id, "CLARIFY_RESUME_ERROR", "补充参数后恢复失败")
 

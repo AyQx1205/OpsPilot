@@ -9,6 +9,10 @@ name: opspilot
 
 x-app-env: &app-env
   APP_ENV: docker
+  # 安全：容器环境必须显式提供管理员令牌，禁止使用默认值
+  ADMIN_TOKEN: ${ADMIN_TOKEN:?必须显式设置 ADMIN_TOKEN}
+  # 可信头身份默认关闭；演示环境需在 .env 显式设置 ALLOW_HEADER_AUTH=true
+  ALLOW_HEADER_AUTH: ${ALLOW_HEADER_AUTH:-false}
   LOG_JSON: "true"
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-opspilot}:${POSTGRES_PASSWORD:-opspilot}@postgres:5432/${POSTGRES_DB:-opspilot}
   REDIS_URL: redis://redis:6379/0
@@ -56,6 +60,18 @@ services:
       timeout: 3s
       retries: 12
 
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: opspilot-migrate
+    environment: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
   mcp-server:
     build:
       context: .
@@ -71,6 +87,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     command:
       ["uvicorn", "app.mcp.server.app:create_http_app", "--factory", "--host", "0.0.0.0", "--port", "8001"]
     healthcheck:
@@ -96,6 +114,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       mcp-server:
         condition: service_healthy
     command:
@@ -120,6 +140,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       mcp-server:
         condition: service_healthy
     command:

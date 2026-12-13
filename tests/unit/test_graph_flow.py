@@ -15,6 +15,7 @@ from app.agent.graph import (
     route_after_request,
     route_after_validate,
 )
+from app.agent.nodes.execution import derive_status
 
 MAX_ROUNDS = 2
 
@@ -83,3 +84,36 @@ def test_failed_step_skips_verify() -> None:
     assert route_after_execute(state(step_results=[{"ok": True}])) == "verify"
     assert route_after_execute(state(step_results=[{"ok": True}, {"ok": False}])) == "finalize"
     assert route_after_execute(state(step_results=[])) == "finalize"
+
+
+def _success_state(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "intent": "resource_request",
+        "drafts": [{"type": "resource"}],
+        "step_results": [{"ok": True}],
+    }
+    base.update(overrides)
+    return base
+
+
+def test_verified_false_marks_task_failed() -> None:
+    """回读校验未通过时不能宣告成功。"""
+    status, error = derive_status(_success_state(verified=False))
+
+    assert status == "failed"
+    assert error == {"code": "VERIFY_FAILED", "message": "执行结果回读校验未通过"}
+
+
+def test_verified_true_marks_task_succeeded() -> None:
+    status, error = derive_status(_success_state(verified=True))
+
+    assert status == "succeeded"
+    assert error is None
+
+
+def test_missing_verified_keeps_previous_behavior() -> None:
+    """未跑校验（字段缺失）保持原行为，避免影响非执行路径的状态推导。"""
+    status, error = derive_status(_success_state())
+
+    assert status == "succeeded"
+    assert error is None

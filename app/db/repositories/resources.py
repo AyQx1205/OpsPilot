@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any, cast
 
-from sqlalchemy import Numeric, func, select
+from sqlalchemy import Numeric, func, or_, select
 from sqlalchemy import cast as sa_cast
 
 from app.db.models.enums import ResourceStatus, ResourceType
@@ -25,6 +25,8 @@ class ResourceRepository(BaseRepository):
         self,
         *,
         project_id: int | None = None,
+        project_ids: Sequence[int] | None = None,
+        include_unassigned: bool = False,
         resource_type: ResourceType | None = None,
         status: ResourceStatus | None = None,
         min_cpu: float | None = None,
@@ -35,6 +37,17 @@ class ResourceRepository(BaseRepository):
         stmt = select(Resource).order_by(Resource.id)
         if project_id is not None:
             stmt = stmt.where(Resource.project_id == project_id)
+        elif project_ids is not None:
+            # 限定在调用人参与的项目内，可选包含未分配的公共资源池
+            if include_unassigned:
+                stmt = stmt.where(
+                    or_(
+                        Resource.project_id.in_(project_ids),
+                        Resource.project_id.is_(None),
+                    )
+                )
+            else:
+                stmt = stmt.where(Resource.project_id.in_(project_ids))
         if resource_type is not None:
             stmt = stmt.where(Resource.type == resource_type)
         if status is not None:

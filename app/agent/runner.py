@@ -10,7 +10,9 @@ thread_id 续跑，也避免跨事件循环复用连接。图运行结束后由
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
 import uuid
 from typing import Any
 
@@ -36,11 +38,63 @@ from app.services.task_service import apply_graph_result, extract_interrupt
 
 logger = logging.getLogger(__name__)
 
-RESUMABLE_STATUSES: tuple[TaskStatus, ...] = (
-    TaskStatus.WAITING_INPUT,
-    TaskStatus.WAITING_APPROVAL,
-    TaskStatus.RUNNING,
-)
+# 进程级共享检索栈：BM25 只读、Milvus 客户端支持跨线程读，可在任务间复用
+_shared_retriever: HybridRetriever | None = None
+_shared_retriever_key: tuple[Any, ...] | None = None
+_shared_retriever_lock = threading.Lock()
+
+
+def _retriever_key(settings: Settings) -> tuple[Any, ...]:
+    return (
+        settings.vector_db_uri,
+        settings.vector_db_collection,
+        settings.embedding_mode.value,
+        settings.embedding_model,
+        settings.embedding_dim,
+    )
+
+
+def _build_shared_retriever(settings: Settings) -> HybridRetriever:
+    global _shared_retriever, _shared_retriever_key
+    key = _retriever_key(settings)
+    with _shared_retriever_lock:
+        if _shared_retriever is None or _shared_retriever_key != key:
+            _shared_retriever = HybridRetriever.from_settings(settings)
+            _shared_retriever_key = key
+        return _shared_retriever
+
+
+async def get_shared_retriever(settings: Settings) -> HybridRetriever:
+    """获取进程级检索栈；首次构建放到线程，避免阻塞事件循环。"""
+    if _shared_retriever is not None and _shared_retriever_key == _retriever_key(settings):
+        return _shared_retriever
+    return await asyncio.to_thread(_build_shared_retriever, settings)
+
+
+def reset_shared_retriever() -> None:
+    """测试/进程退出时释放共享检索栈。"""
+    global _shared_retriever, _shared_retriever_key
+    with _shared_retriever_lock:
+        retriever = _shared_retriever
+        _shared_retriever = None
+        _shared_retriever_key = None
+    if retriever is not None:
+        retriever.close()
+
+
+# 恢复入参键 -> (任务必须处于的状态, 待恢复中断类型)
+RESUME_EXPECTATIONS: dict[str, tuple[TaskStatus, str]] = {
+    "decision": (TaskStatus.WAITING_APPROVAL, "approval"),
+    "values": (TaskStatus.WAITING_INPUT, "clarify"),
+}
+
+
+def _resume_expectation(resume_value: dict[str, Any]) -> tuple[TaskStatus, str]:
+    """根据恢复入参判断本次恢复应处于的中断，未知入参直接拒绝。"""
+    for key, expectation in RESUME_EXPECTATIONS.items():
+        if key in resume_value:
+            return expectation
+    raise BadRequestError("恢复参数必须包含 decision 或 values")
 
 
 def build_initial_state(task: Task) -> OpsState:
@@ -88,12 +142,21 @@ async def run_task(
                     raise BadRequestError(
                         f"任务 {task_id} 当前状态为 {task.status}，不能重新执行"
                     )
-            elif task.status not in RESUMABLE_STATUSES:
-                raise ConflictError(
-                    f"任务 {task_id} 当前状态为 {task.status.value}，不能恢复执行",
-                    code="TASK_NOT_RESUMABLE",
-                    details={"status": task.status.value},
-                )
+            else:
+                # 恢复必须与"当前状态 + 待恢复中断类型"同时匹配，防止用错动作恢复
+                expected_status, expected_type = _resume_expectation(resume_value)
+                pending_type = str((task.pending or {}).get("type") or "")
+                if task.status is not expected_status or pending_type != expected_type:
+                    raise ConflictError(
+                        f"任务 {task_id} 当前状态为 {task.status.value}，"
+                        f"待恢复中断为 {pending_type or '无'}，不能按 {expected_type} 恢复",
+                        code="TASK_NOT_RESUMABLE",
+                        details={
+                            "status": task.status.value,
+                            "pending_type": pending_type or None,
+                            "expected_type": expected_type,
+                        },
+                    )
             initial = build_initial_state(task)
     finally:
         await database.dispose()
@@ -113,9 +176,8 @@ async def run_task(
     }
     payload: Any = Command(resume=resume_value) if resume_value is not None else initial
 
-    owned_retriever = retriever is None
     owned_client = tool_client is None
-    rag = retriever or HybridRetriever.from_settings(resolved)
+    rag = retriever or await get_shared_retriever(resolved)
     client = tool_client or MCPToolClient.from_settings(resolved)
     graph_database = Database(resolved)
     lock_redis = RedisClient(resolved)
@@ -144,8 +206,7 @@ async def run_task(
             async with graph_database.session() as session:
                 await apply_graph_result(session, task_id=task_uuid, result=result)
     finally:
-        if owned_retriever:
-            rag.close()
+        # 共享检索栈由进程持有，不在单次任务结束时关闭
         if owned_client:
             await client.close()
         await graph_database.dispose()

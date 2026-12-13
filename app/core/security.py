@@ -1,12 +1,13 @@
 """身份与鉴权（阶段一为开发态简化方案）。
 
 当前实现只做「可信身份头」解析：请求头 X-User-Id 视为已认证用户。
-阶段二接入 users 表后，会在此处补充"用户存在且启用"的校验；
+可通过 `ALLOW_HEADER_AUTH=false` 关闭该方案（docker 环境默认要求显式声明）；
 生产环境需替换为 JWT/OIDC（见 README 安全说明）。
 """
 
 from __future__ import annotations
 
+import hmac
 from dataclasses import dataclass
 
 from app.core.errors import BadRequestError, ForbiddenError, UnauthorizedError
@@ -24,8 +25,10 @@ class Principal:
     is_admin: bool = False
 
 
-def parse_principal(raw_user_id: str | None) -> Principal:
-    """把 X-User-Id 解析为 Principal，缺失或非法时抛 401/400。"""
+def parse_principal(raw_user_id: str | None, *, allow_header_auth: bool = True) -> Principal:
+    """把 X-User-Id 解析为 Principal，缺失、非法或方案关闭时抛 401/400。"""
+    if not allow_header_auth:
+        raise UnauthorizedError("当前环境未启用可信头身份，请接入真实鉴权")
     if raw_user_id is None or not raw_user_id.strip():
         raise UnauthorizedError(f"缺少 {USER_ID_HEADER} 请求头")
     value = raw_user_id.strip()
@@ -39,6 +42,8 @@ def parse_principal(raw_user_id: str | None) -> Principal:
 
 
 def ensure_admin_token(provided: str | None, expected: str) -> None:
-    """管理员接口的令牌校验。"""
-    if not provided or provided != expected:
+    """管理员接口的令牌校验：未配置令牌即关闭入口，比较使用恒定时间算法。"""
+    if not provided or not expected:
+        raise ForbiddenError("管理员令牌无效")
+    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
         raise ForbiddenError("管理员令牌无效")

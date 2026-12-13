@@ -103,24 +103,32 @@ async def resolve_project(
     return None
 
 
+def _check_of(checks: dict[str, Any], index: int, tool: str) -> dict[str, Any] | None:
+    """按 draft 下标读取取证结果，避免同工具多 draft 串号。"""
+    value = checks.get(f"{index}:{tool}")
+    return value if isinstance(value, dict) else None
+
+
 def build_evidence(state: dict[str, Any]) -> Evidence:
     """把 `gather` 节点取得的只读证据按 draft 下标归集。"""
     checks = (state.get("tool_context") or {}).get("checks") or {}
-    quota = checks.get("check_quota")
-    deployment = checks.get("query_deployment")
-    members = checks.get("query_project_members")
-    permission = checks.get("check_permission")
 
     evidence = Evidence()
     for index, draft in enumerate(state.get("drafts") or []):
-        if draft["type"] == "resource" and isinstance(quota, dict):
-            evidence.quota[index] = quota
-        elif draft["type"] == "deploy" and isinstance(deployment, dict):
-            evidence.deployment[index] = list(deployment.get("items") or [])
+        if draft["type"] == "resource":
+            quota = _check_of(checks, index, "check_quota")
+            if quota is not None:
+                evidence.quota[index] = quota
+        elif draft["type"] == "deploy":
+            deployment = _check_of(checks, index, "query_deployment")
+            if deployment is not None:
+                evidence.deployment[index] = list(deployment.get("items") or [])
         elif draft["type"] == "permission":
-            if isinstance(members, dict):
+            members = _check_of(checks, index, "query_project_members")
+            if members is not None:
                 evidence.members[index] = list(members.get("items") or [])
-            if isinstance(permission, dict):
+            permission = _check_of(checks, index, "check_permission")
+            if permission is not None:
                 evidence.permission[index] = permission
     return evidence
 
@@ -239,6 +247,9 @@ async def create_requests(
     now = business_now(settings)
     ttl = timedelta(hours=int(getattr(settings, "approval_ttl_hours", 24)))
     decision = str(policy.get("decision"))
+    if decision not in {"allow", "need_approval"}:
+        # 未知/拒绝决策一律不得建单：宁可失败也不产生"无审批的已通过申请单"
+        raise ValueError(f"策略决策 {decision!r} 不允许创建申请单（fail-closed）")
     need_approval = decision == "need_approval"
     request_repo = OpRequestRepository(session)
     approval_repo = ApprovalRepository(session)
@@ -357,7 +368,10 @@ async def decide_task(
         raise ConflictError(f"非法审批决策：{decision}", code="INVALID_APPROVAL_DECISION")
 
     target_status = DECISION_TO_APPROVAL[decision]
-    approvals = list(await ApprovalRepository(session).list_by_task(task_id))
+    # 整单审批：先按 id 顺序锁住全部审批单，再读取状态，避免并发决策互相覆盖
+    approvals = list(
+        await ApprovalRepository(session).list_by_task(task_id, for_update=True)
+    )
     if not approvals:
         raise NotFoundError(f"任务 {task_id} 没有待审批记录")
 
@@ -370,6 +384,24 @@ async def decide_task(
                 f"审批单 {expected_approval_id} 当前状态为 {expected.status.value}，不能重复处理",
                 code="APPROVAL_ALREADY_DECIDED",
                 details={"approval_id": expected.id, "status": expected.status.value},
+            )
+
+    if decision != "timeout":
+        # 拿到锁后复核有效期，避免"先读到未过期、再加锁时已过期"仍被通过
+        expired = next(
+            (
+                item
+                for item in approvals
+                if ApprovalStatus(item.status) == ApprovalStatus.PENDING
+                and item.expires_at < now
+            ),
+            None,
+        )
+        if expired is not None:
+            raise ConflictError(
+                f"审批单 {expired.id} 已于 {expired.expires_at.isoformat()} 过期",
+                code="APPROVAL_EXPIRED",
+                details={"approval_id": expired.id},
             )
 
     changed = 0
@@ -391,7 +423,14 @@ async def decide_task(
         changed += 1
 
     request_ids = [item.request_id for item in approvals]
-    await mark_request_status(session, request_ids, DECISION_TO_REQUEST[decision], now=now)
+    # 只允许从"待审批"迁移，防止迟到决策覆盖已执行完成的申请单
+    await mark_request_status(
+        session,
+        request_ids,
+        DECISION_TO_REQUEST[decision],
+        now=now,
+        expected=(RequestStatus.PENDING_APPROVAL,),
+    )
     for approval in approvals:
         session.add(
             AuditLog(
@@ -416,13 +455,19 @@ async def decide_task(
 
 async def expire_approvals(session: AsyncSession, *, now: datetime) -> list[dict[str, Any]]:
     """把超过有效期仍为 pending 的审批置为 expired（幂等）。"""
-    rows = await ApprovalRepository(session).list_pending_expired(now)
+    # 行锁 + 条件更新：与人工审批竞争时只有一方能完成状态迁移
+    rows = await ApprovalRepository(session).list_pending_expired(now, for_update=True)
     expired: list[dict[str, Any]] = []
     for approval in rows:
         approval.status = ApprovalStatus.EXPIRED
         approval.decided_at = now
         approval.comment = approval.comment or "审批超时未处理"
-        await mark_request_status(session, [approval.request_id], RequestStatus.EXPIRED)
+        await mark_request_status(
+            session,
+            [approval.request_id],
+            RequestStatus.EXPIRED,
+            expected=(RequestStatus.PENDING_APPROVAL,),
+        )
         session.add(
             AuditLog(
                 actor_type=ActorType.SYSTEM,

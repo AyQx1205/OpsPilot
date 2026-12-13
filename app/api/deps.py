@@ -44,19 +44,21 @@ async def get_session(
 
 
 def get_principal(
+    settings: Annotated[Settings, Depends(get_app_settings)],
     x_user_id: Annotated[str | None, Header(alias=USER_ID_HEADER)] = None,
 ) -> Principal:
-    """必须携带 X-User-Id 的接口使用。"""
-    return parse_principal(x_user_id)
+    """必须携带 X-User-Id 的接口使用；未启用可信头身份时拒绝。"""
+    return parse_principal(x_user_id, allow_header_auth=settings.allow_header_auth)
 
 
 def get_optional_principal(
+    settings: Annotated[Settings, Depends(get_app_settings)],
     x_user_id: Annotated[str | None, Header(alias=USER_ID_HEADER)] = None,
 ) -> Principal | None:
     """公开接口使用：带了身份就解析，没带返回 None。"""
     if x_user_id is None or not x_user_id.strip():
         return None
-    return parse_principal(x_user_id)
+    return parse_principal(x_user_id, allow_header_auth=settings.allow_header_auth)
 
 
 def require_admin(

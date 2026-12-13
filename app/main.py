@@ -95,12 +95,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 def create_app(settings: Settings | None = None) -> FastAPI:
     resolved = settings or get_settings()
     configure_logging(resolved)
+    if resolved.debug:
+        # FastAPI debug=True 会用调试页绕过统一异常处理器，安全上不可接受
+        logger.warning("app.debug_ignored", extra={"event": "config", "config": "DEBUG"})
 
     application = FastAPI(
         title=f"{resolved.app_name} API",
         description="基于 LangGraph 与 MCP 的智能 DevOps 自动化运维 Agent 平台",
         version=resolved.app_version,
-        debug=resolved.debug,
+        debug=False,
         lifespan=lifespan,
         docs_url="/docs",
         redoc_url=None,

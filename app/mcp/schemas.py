@@ -33,8 +33,10 @@ ERROR_CODES: dict[str, bool] = {
     "VERSION_NOT_AVAILABLE": False,
     "ROLLBACK_REQUIRED": False,
     "CHANGE_NOT_APPROVED": False,
+    "CHANGE_PAYLOAD_MISMATCH": False,
     "DEPLOY_IN_PROGRESS": False,
     "IDEMPOTENT_REPLAY": False,
+    "IDEMPOTENCY_KEY_REUSED": False,
     "INTERNAL_ERROR": True,
 }
 

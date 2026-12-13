@@ -11,7 +11,7 @@ import pytest
 from fastapi import BackgroundTasks
 
 from app.core.config import Settings, TaskTrigger
-from app.core.errors import ServiceUnavailableError
+from app.core.errors import ConflictError, ServiceUnavailableError
 from app.services import idempotency_service, lock_service
 
 
@@ -154,3 +154,53 @@ async def test_idempotency_mapping_roundtrip() -> None:
     assert await idempotency_service.lookup_task_id(redis, "cid-1") is None
     await idempotency_service.remember(redis, "cid-1", "task-1", ttl_seconds=60)
     assert await idempotency_service.lookup_task_id(redis, "cid-1") == "task-1"
+
+
+@pytest.mark.asyncio
+async def test_inline_handlers_skip_failure_on_task_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """锁冲突时任务仍由当前执行者持有，不能判为终态。"""
+    from app.services import task_dispatch
+
+    marked: list[tuple[Any, ...]] = []
+
+    async def fake_run(*_: Any, **__: Any) -> None:
+        raise ConflictError("任务正在执行中", code="TASK_LOCKED")
+
+    async def fake_mark(*args: Any) -> None:
+        marked.append(args)
+
+    monkeypatch.setattr(task_dispatch, "run_with_compatible_loop", fake_run)
+    monkeypatch.setattr(task_dispatch, "mark_task_failed", fake_mark)
+    settings = settings_with()
+
+    await task_dispatch.run_inline("task-lock-1", settings)
+    await task_dispatch.resume_inline("task-lock-2", "approved", 1, "ok", settings)
+    await task_dispatch.clarify_inline("task-lock-3", {"project_id": 1}, settings)
+
+    assert marked == []
+
+
+@pytest.mark.asyncio
+async def test_inline_resume_failure_marks_task_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import task_dispatch
+
+    marked: list[tuple[Any, ...]] = []
+
+    async def fake_run(*_: Any, **__: Any) -> None:
+        raise RuntimeError("graph crashed")
+
+    async def fake_mark(*args: Any) -> None:
+        marked.append(args)
+
+    monkeypatch.setattr(task_dispatch, "run_with_compatible_loop", fake_run)
+    monkeypatch.setattr(task_dispatch, "mark_task_failed", fake_mark)
+
+    await task_dispatch.resume_inline("task-fail-1", "approved", 1, "ok", settings_with())
+
+    assert len(marked) == 1
+    assert marked[0][1] == "task-fail-1"
+    assert marked[0][2] == "RESUME_ERROR"

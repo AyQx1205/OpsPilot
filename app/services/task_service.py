@@ -25,6 +25,13 @@ INTERRUPT_TO_STATUS: dict[str, TaskStatus] = {
 }
 INTERRUPT_TO_NODE: dict[str, str] = {"clarify": "clarify", "approval": "approve"}
 
+# 终态不可被后续图结果覆盖：防止并发恢复/兜底失败后又被旧结果改写
+TERMINAL_STATUSES: tuple[TaskStatus, ...] = (
+    TaskStatus.SUCCEEDED,
+    TaskStatus.FAILED,
+    TaskStatus.CANCELLED,
+)
+
 
 def extract_interrupt(result: dict[str, Any]) -> dict[str, Any] | None:
     """从图执行结果里取出中断载荷（澄清或审批）。"""
@@ -46,12 +53,23 @@ async def apply_graph_result(
 ) -> Task | None:
     """把一次运行结果写回任务行，并追加一条任务事件。"""
     repository = TaskRepository(session)
-    task = await repository.get(task_id)
+    # 行锁保证"读状态 → 写结果"之间不被并发收尾覆盖
+    task = await session.get(Task, task_id, with_for_update=True)
     if task is None:
         logger.warning(
             "task.result_without_task", extra={"event": "task", "task_id": str(task_id)}
         )
         return None
+    if task.status in TERMINAL_STATUSES:
+        logger.warning(
+            "task.result_ignored_terminal",
+            extra={
+                "event": "task",
+                "task_id": str(task_id),
+                "status": task.status.value,
+            },
+        )
+        return task
 
     now = clock.now()
     if task.started_at is None:

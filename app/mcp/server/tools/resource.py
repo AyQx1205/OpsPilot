@@ -26,6 +26,7 @@ from app.mcp.server.guard import (
     ToolContext,
     ToolFailure,
     execute,
+    member_project_ids,
     require_capability,
     require_member,
 )
@@ -77,8 +78,15 @@ def _remaining(usage: QuotaUsage) -> dict[str, Any]:
 async def _query_resource(params: QueryResourceInput, ctx: ToolContext) -> dict[str, Any]:
     if params.project_id is not None:
         await require_member(ctx.session, project_id=params.project_id, actor_id=ctx.actor_id)
+        project_ids = None
+    else:
+        # 不指定项目时只看"自己参与的项目 + 未分配的公共池"，
+        # 避免任意用户借全局查询遍历其他项目的资源。
+        project_ids = await member_project_ids(ctx.session, ctx.actor_id)
     rows, total = await ResourceRepository(ctx.session).list(
         project_id=params.project_id,
+        project_ids=project_ids,
+        include_unassigned=True,
         resource_type=ResourceType(params.resource_type) if params.resource_type else None,
         status=ResourceStatus(params.status) if params.status else None,
         min_cpu=params.min_cpu,

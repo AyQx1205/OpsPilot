@@ -5,15 +5,18 @@
    且必须是目标项目成员；权限码能力由服务端角色表独立判定。
 2. **幂等台账复用 `audit_logs`**：写工具成功后在同事务内追加一条
    `action="mcp.<tool>"`、`detail.idempotency_key=<key>`、`detail.result=<首次结果>`
-   的审计记录；同键重放直接返回首次结果。同键调用先用
-   `pg_advisory_xact_lock` 串行化，避免并发双写。
+   的审计记录；同键重放直接返回首次结果。重放键必须绑定首次调用的 actor 与入参，
+   不一致一律拒绝。同键调用先用 `pg_advisory_xact_lock` 串行化，避免并发双写。
 3. **已知业务错误走返回信封**，未预期异常统一 `INTERNAL_ERROR` 且不泄露堆栈。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +30,7 @@ from app.db.models.audit import AuditLog
 from app.db.models.enums import ActorType, UserRole
 from app.db.models.projects import ProjectMember
 from app.db.models.users import User
+from app.db.models.workflow import OpRequest
 from app.db.repositories.projects import MemberRepository
 from app.mcp.schemas import ERROR_CODES, ToolErrorInfo, ToolMeta, ToolResponse
 from app.mcp.server.database import session_scope
@@ -166,16 +170,38 @@ def _audit_target(data: dict[str, Any]) -> tuple[str, str]:
     if "change_id" in data:
         return "change_request", str(data["change_id"])
     if "resource_ids" in data:
-        return "resource", ",".join(str(item) for item in data.get("codes", []))
+        # target_id 取主键，与 deployment/change/user 的口径一致
+        return "resource", ",".join(str(item) for item in data.get("resource_ids") or [])
     if "user_id" in data:
         return "permission", str(data["user_id"])
     return "tool", ""
 
 
+def _arguments_digest(arguments: dict[str, Any]) -> str:
+    """入参规范化哈希：排序键 + 紧凑分隔符，字段顺序不同也视为同一请求。"""
+    canonical = json.dumps(
+        arguments,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 async def find_replay(
-    session: AsyncSession, *, tool: str, idempotency_key: str
+    session: AsyncSession,
+    *,
+    tool: str,
+    idempotency_key: str,
+    actor_id: int,
+    arguments: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """同键重放查询；先加事务级咨询锁，避免并发同键双写。"""
+    """同键重放查询；先加事务级咨询锁，避免并发同键双写。
+
+    重放结果只在 actor 与入参都一致时返回：换人复用键或改动参数都会拒绝，
+    防止他人借幂等键读取首次结果，也防止同键执行不同操作。
+    """
     await session.execute(
         select(func.pg_advisory_xact_lock(func.hashtext(f"{_audit_action(tool)}:{idempotency_key}")))
     )
@@ -191,8 +217,46 @@ async def find_replay(
     )
     if row is None:
         return None
+    if row.actor_id != actor_id:
+        raise ToolFailure(
+            "IDEMPOTENCY_KEY_REUSED",
+            "幂等键已被其他调用方使用，拒绝重放",
+            details={"tool": tool},
+        )
+    stored = (row.detail or {}).get("arguments")
+    if not isinstance(stored, dict) or _arguments_digest(stored) != _arguments_digest(arguments):
+        raise ToolFailure(
+            "IDEMPOTENCY_KEY_REUSED",
+            "幂等键已用于不同的入参，拒绝重放",
+            details={"tool": tool},
+        )
     result = (row.detail or {}).get("result")
     return result if isinstance(result, dict) else None
+
+
+def _task_id_of(arguments: dict[str, Any]) -> uuid.UUID | None:
+    raw = arguments.get("task_id")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return uuid.UUID(raw)
+    except ValueError:
+        return None
+
+
+async def _resolve_task_id(
+    session: AsyncSession, *, arguments: dict[str, Any], data: dict[str, Any]
+) -> uuid.UUID | None:
+    """审计 task_id：优先取入参，其次由 change_id 反查变更单所属任务。"""
+    task_id = _task_id_of(arguments)
+    if task_id is not None:
+        return task_id
+    change_id = data.get("change_id") or arguments.get("change_id")
+    if isinstance(change_id, int):
+        change = await session.get(OpRequest, change_id)
+        if change is not None:
+            return change.task_id
+    return None
 
 
 async def record_audit(
@@ -200,11 +264,12 @@ async def record_audit(
     *,
     tool: str,
     actor_id: int,
-    idempotency_key: str,
+    idempotency_key: str | None,
     arguments: dict[str, Any],
     data: dict[str, Any],
 ) -> None:
     target_type, target_id = _audit_target(data)
+    task_id = await _resolve_task_id(session, arguments=arguments, data=data)
     session.add(
         AuditLog(
             actor_type=ActorType.AGENT,
@@ -212,7 +277,7 @@ async def record_audit(
             action=_audit_action(tool),
             target_type=target_type,
             target_id=target_id or "-",
-            task_id=None,
+            task_id=task_id,
             detail={
                 "idempotency_key": idempotency_key,
                 "project_id": arguments.get("project_id"),
@@ -222,6 +287,40 @@ async def record_audit(
         )
     )
     await session.flush()
+
+
+async def record_rejection(
+    *,
+    tool: str,
+    actor_id: int,
+    idempotency_key: str | None,
+    arguments: dict[str, Any],
+    failure: ToolFailure,
+) -> None:
+    """拒绝/失败尝试单独落审计（独立事务，不受主事务回滚影响）。"""
+    try:
+        async with session_scope() as session:
+            session.add(
+                AuditLog(
+                    actor_type=ActorType.AGENT,
+                    actor_id=actor_id,
+                    action=f"{_audit_action(tool)}.rejected",
+                    target_type="tool",
+                    target_id="-",
+                    task_id=_task_id_of(arguments),
+                    detail={
+                        "idempotency_key": idempotency_key,
+                        "project_id": arguments.get("project_id"),
+                        "arguments": arguments,
+                        "error": {"code": failure.code, "message": failure.message},
+                    },
+                )
+            )
+    except Exception:
+        logger.exception(
+            "mcp.audit_rejected_failed",
+            extra={"event": "audit", "tool": tool, "error_code": failure.code},
+        )
 
 
 # ------------------------------ 执行入口 ------------------------------
@@ -308,7 +407,11 @@ async def execute(
             if write:
                 assert idempotency_key is not None
                 replay = await find_replay(
-                    session, tool=tool, idempotency_key=idempotency_key
+                    session,
+                    tool=tool,
+                    idempotency_key=idempotency_key,
+                    actor_id=context.actor_id,
+                    arguments=params.model_dump(mode="json"),
                 )
                 if replay is not None:
                     logger.info(
@@ -339,11 +442,24 @@ async def execute(
                 tool, data, started=started, idempotency_key=idempotency_key
             )
     except ToolFailure as exc:
+        await record_rejection(
+            tool=tool,
+            actor_id=actor,
+            idempotency_key=idempotency_key if isinstance(idempotency_key, str) else None,
+            arguments=arguments,
+            failure=exc,
+        )
         return _envelope_error(tool, exc, started)
     except AppError as exc:
-        return _envelope_error(
-            tool, ToolFailure(exc.code, exc.message, details=exc.details), started
+        failure = ToolFailure(exc.code, exc.message, details=exc.details)
+        await record_rejection(
+            tool=tool,
+            actor_id=actor,
+            idempotency_key=idempotency_key if isinstance(idempotency_key, str) else None,
+            arguments=arguments,
+            failure=failure,
         )
+        return _envelope_error(tool, failure, started)
     except Exception:
         logger.exception("mcp.tool_crashed", extra={"event": "tool", "tool": tool})
         return _envelope_error(tool, ToolFailure("INTERNAL_ERROR", "工具内部错误"), started)

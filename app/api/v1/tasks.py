@@ -23,12 +23,17 @@ from app.api.deps import (
     require_user,
 )
 from app.core.config import Settings
-from app.core.errors import NotFoundError, ServiceUnavailableError
+from app.core.errors import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ServiceUnavailableError,
+)
 from app.core.redis import RedisClient
 from app.db.models.enums import TaskStatus
 from app.db.models.users import User
 from app.db.models.workflow import Task
-from app.db.repositories.projects import ProjectRepository
+from app.db.repositories.projects import MemberRepository, ProjectRepository
 from app.db.repositories.workflow import (
     ExecutionRepository,
     OpRequestRepository,
@@ -57,6 +62,15 @@ PageDep = Annotated[PageParams, Depends(pagination)]
 UserDep = Annotated[User, Depends(require_user)]
 
 
+def _ensure_task_owner(task: Task, user: User) -> None:
+    """幂等命中必须校验归属：不得用他人的 client_request_id 读取任务。"""
+    if task.user_id != user.id:
+        raise ConflictError(
+            "该 client_request_id 已被其他用户使用",
+            code="CLIENT_REQUEST_ID_CONFLICT",
+        )
+
+
 @router.post(
     "/tasks",
     response_model=TaskRead,
@@ -81,9 +95,11 @@ async def create_task(
         if cached_task_id:
             cached = await repository.get(uuid.UUID(cached_task_id))
             if cached is not None:
+                _ensure_task_owner(cached, user)
                 return TaskRead.model_validate(cached)
         existing = await repository.get_by_client_request_id(payload.client_request_id)
         if existing is not None:
+            _ensure_task_owner(existing, user)
             await idempotency_service.remember(
                 redis,
                 payload.client_request_id,
@@ -92,11 +108,15 @@ async def create_task(
             )
             return TaskRead.model_validate(existing)
 
-    if (
-        payload.project_id is not None
-        and await ProjectRepository(session).get(payload.project_id) is None
-    ):
-        raise NotFoundError(f"项目 {payload.project_id} 不存在")
+    if payload.project_id is not None:
+        if await ProjectRepository(session).get(payload.project_id) is None:
+            raise NotFoundError(f"项目 {payload.project_id} 不存在")
+        # 只允许项目成员提交任务，避免在他人项目下产生申请与副作用
+        if await MemberRepository(session).role_of(payload.project_id, user.id) is None:
+            raise ForbiddenError(
+                f"用户 {user.id} 不是项目 {payload.project_id} 的成员",
+                code="PROJECT_FORBIDDEN",
+            )
 
     task = Task(
         id=uuid.uuid4(),
@@ -115,6 +135,7 @@ async def create_task(
         existing = await repository.get_by_client_request_id(payload.client_request_id or "")
         if existing is None:
             raise
+        _ensure_task_owner(existing, user)
         await idempotency_service.remember(
             redis,
             payload.client_request_id or "",
@@ -184,6 +205,12 @@ async def clarify_task(
     task = await TaskRepository(session).get(task_id)
     if task is None or task.user_id != user.id:
         raise NotFoundError(f"任务 {task_id} 不存在")
+    if task.status != TaskStatus.WAITING_INPUT:
+        raise ConflictError(
+            f"任务 {task_id} 当前状态为 {task.status.value}，不能补充参数",
+            code="TASK_NOT_RESUMABLE",
+            details={"status": task.status.value},
+        )
     try:
         enqueue_clarify(str(task.id), payload.values, settings, background)
     except ServiceUnavailableError:

@@ -62,12 +62,19 @@ def make_retrieve(retriever: HybridRetriever | None) -> NodeFn:
     return retrieve
 
 
+def check_key(draft_index: int, tool: str) -> str:
+    """取证结果的键：按 draft 下标隔离，避免同工具多 draft 互相覆盖。"""
+    return f"{draft_index}:{tool}"
+
+
 async def _call(
     client: ToolClient,
     tool: str,
     arguments: dict[str, Any],
     checks: dict[str, Any],
     errors: list[dict[str, Any]],
+    *,
+    draft_index: int,
 ) -> dict[str, Any] | None:
     """调用一个只读工具，成功写入 checks，失败写入 errors，永不抛错。"""
     try:
@@ -78,9 +85,16 @@ async def _call(
             "agent.gather_tool_failed",
             extra={"event": "gather", "tool": tool, "error_code": str(code)},
         )
-        errors.append({"tool": tool, "code": str(code), "message": str(exc)})
+        errors.append(
+            {
+                "tool": tool,
+                "draft_index": draft_index,
+                "code": str(code),
+                "message": str(exc),
+            }
+        )
         return None
-    checks[tool] = data
+    checks[check_key(draft_index, tool)] = data
     return data
 
 
@@ -92,6 +106,7 @@ async def _gather_permission(
     draft: RequestDraft,
     checks: dict[str, Any],
     errors: list[dict[str, Any]],
+    draft_index: int,
 ) -> None:
     """先查成员拿到目标用户 id，再查该用户已有的权限码（用于避免重复授予）。"""
     members = await _call(
@@ -100,6 +115,7 @@ async def _gather_permission(
         {"actor": actor, "project_id": project_id},
         checks,
         errors,
+        draft_index=draft_index,
     )
     target = draft["payload"].get("target_user")
     codes = draft["payload"].get("codes") or []
@@ -115,7 +131,12 @@ async def _gather_permission(
     )
     if user_id is None:
         errors.append(
-            {"tool": "query_project_members", "code": "TARGET_NOT_MEMBER", "message": target}
+            {
+                "tool": "query_project_members",
+                "draft_index": draft_index,
+                "code": "TARGET_NOT_MEMBER",
+                "message": target,
+            }
         )
         return
     await _call(
@@ -129,6 +150,7 @@ async def _gather_permission(
         },
         checks,
         errors,
+        draft_index=draft_index,
     )
 
 
@@ -142,7 +164,7 @@ def make_gather(client: ToolClient | None) -> NodeFn:
         checks: dict[str, Any] = {}
         errors: list[dict[str, Any]] = []
         tasks: list[Coroutine[Any, Any, Any]] = []
-        for draft in state.get("drafts", []):
+        for draft_index, draft in enumerate(state.get("drafts", [])):
             payload = draft["payload"]
             if draft["type"] == "resource":
                 tasks.append(
@@ -159,6 +181,7 @@ def make_gather(client: ToolClient | None) -> NodeFn:
                         },
                         checks,
                         errors,
+                        draft_index=draft_index,
                     )
                 )
             elif draft["type"] == "deploy":
@@ -174,6 +197,7 @@ def make_gather(client: ToolClient | None) -> NodeFn:
                         },
                         checks,
                         errors,
+                        draft_index=draft_index,
                     )
                 )
             elif draft["type"] == "permission":
@@ -185,6 +209,7 @@ def make_gather(client: ToolClient | None) -> NodeFn:
                         draft=draft,
                         checks=checks,
                         errors=errors,
+                        draft_index=draft_index,
                     )
                 )
         if tasks:

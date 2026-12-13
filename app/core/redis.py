@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar, cast
 
@@ -14,7 +15,13 @@ from redis.asyncio import Redis
 
 from app.core.config import Settings
 
+logger = logging.getLogger(__name__)
+
 T = TypeVar("T")
+
+# Redis 连接/读写超时：避免网络异常时请求无限挂起（秒）
+SOCKET_CONNECT_TIMEOUT = 2.0
+SOCKET_TIMEOUT = 5.0
 
 # 只有持有者才能释放锁，避免误删其他进程重新抢到的同名锁
 _RELEASE_LOCK_SCRIPT = """
@@ -27,7 +34,12 @@ return 0
 
 class RedisClient:
     def __init__(self, settings: Settings) -> None:
-        self._client: Redis = Redis.from_url(settings.redis_url, decode_responses=True)
+        self._client: Redis = Redis.from_url(
+            settings.redis_url,
+            decode_responses=True,
+            socket_connect_timeout=SOCKET_CONNECT_TIMEOUT,
+            socket_timeout=SOCKET_TIMEOUT,
+        )
         self._prefix = settings.redis_key_prefix
         self._default_ttl = settings.cache_ttl_seconds
 
@@ -80,8 +92,12 @@ class RedisClient:
 
     async def set_json(self, key: str, value: Any, ttl_seconds: int | None = None) -> None:
         ttl = self._default_ttl if ttl_seconds is None else ttl_seconds
+        if ttl <= 0:
+            # TTL=0 表示停用缓存：宁可少缓存，也不写永久键
+            logger.warning("redis.cache_disabled", extra={"event": "cache", "key": key})
+            return
         payload = json.dumps(value, ensure_ascii=False, default=str)
-        await self._client.set(key, payload, ex=ttl or None)
+        await self._client.set(key, payload, ex=ttl)
 
     async def get_or_set(
         self, key: str, factory: Callable[[], Awaitable[T]], ttl_seconds: int | None = None

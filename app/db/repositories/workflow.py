@@ -71,17 +71,20 @@ class OpRequestRepository(BaseRepository):
         return rows.all()
 
     async def next_request_no(self, now: datetime) -> str:
-        """按天分配申请单号；咨询锁避免并发取到同一序号。"""
+        """按天分配申请单号；咨询锁 + 最大序号，删除历史行后也不会撞唯一约束。"""
         await self.session.execute(
             select(func.pg_advisory_xact_lock(func.hashtext("op_requests:request_no")))
         )
         prefix = f"REQ-{now:%Y%m%d}-"
-        used = await self.session.scalar(
-            select(func.count())
-            .select_from(OpRequest)
-            .where(OpRequest.request_no.like(f"{prefix}%"))
+        numbers = await self.session.scalars(
+            select(OpRequest.request_no).where(OpRequest.request_no.like(f"{prefix}%"))
         )
-        return f"{prefix}{int(used or 0) + 1:04d}"
+        max_seq = 0
+        for request_no in numbers:
+            suffix = str(request_no).rsplit("-", 1)[-1]
+            if suffix.isdigit():
+                max_seq = max(max_seq, int(suffix))
+        return f"{prefix}{max_seq + 1:04d}"
 
     async def find_same(
         self, *, task_id: uuid.UUID, request_type: RequestType, payload_hash: str
@@ -158,10 +161,14 @@ class ApprovalRepository(BaseRepository):
             )
         return await fetch_page(self.session, stmt, limit=limit, offset=offset)
 
-    async def list_by_task(self, task_id: uuid.UUID) -> Sequence[Approval]:
-        rows = await self.session.scalars(
-            select(Approval).where(Approval.task_id == task_id).order_by(Approval.id)
-        )
+    async def list_by_task(
+        self, task_id: uuid.UUID, *, for_update: bool = False
+    ) -> Sequence[Approval]:
+        stmt = select(Approval).where(Approval.task_id == task_id).order_by(Approval.id)
+        if for_update:
+            # 整单审批需要锁住该任务的全部审批单，避免并发决策互相覆盖
+            stmt = stmt.with_for_update()
+        rows = await self.session.scalars(stmt)
         return rows.all()
 
     async def pending_for_request(self, request_id: int) -> Approval | None:
@@ -172,14 +179,17 @@ class ApprovalRepository(BaseRepository):
         )
 
     async def list_pending_expired(
-        self, now: datetime, *, limit: int = 100
+        self, now: datetime, *, limit: int = 100, for_update: bool = False
     ) -> Sequence[Approval]:
-        rows = await self.session.scalars(
+        stmt = (
             select(Approval)
             .where(Approval.status == ApprovalStatus.PENDING, Approval.expires_at < now)
             .order_by(Approval.id)
             .limit(limit)
         )
+        if for_update:
+            stmt = stmt.with_for_update()
+        rows = await self.session.scalars(stmt)
         return rows.all()
 
 
@@ -213,15 +223,27 @@ class WorkflowRepository:
 
 
 async def mark_request_status(
-    session: Any, request_ids: Sequence[int], status: RequestStatus, *, now: datetime | None = None
-) -> None:
+    session: Any,
+    request_ids: Sequence[int],
+    status: RequestStatus,
+    *,
+    now: datetime | None = None,
+    expected: Sequence[RequestStatus] | None = None,
+) -> int:
+    """更新申请单状态，返回实际更新行数。
+
+    `expected` 非空时只允许从指定状态迁移，用于审批/过期等竞争路径，
+    防止迟到操作把已执行完成的申请单回退。
+    """
     if not request_ids:
-        return
+        return 0
     values: dict[str, Any] = {"status": status}
     if status == RequestStatus.APPROVED and now is not None:
         values["approved_at"] = now
     if status in (RequestStatus.SUCCEEDED, RequestStatus.FAILED) and now is not None:
         values["executed_at"] = now
-    await session.execute(
-        update(OpRequest).where(OpRequest.id.in_(list(request_ids))).values(**values)
-    )
+    stmt = update(OpRequest).where(OpRequest.id.in_(list(request_ids)))
+    if expected is not None:
+        stmt = stmt.where(OpRequest.status.in_(list(expected)))
+    result = await session.execute(stmt.values(**values))
+    return int(getattr(result, "rowcount", 0) or 0)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -11,15 +11,18 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import clock
+from app.core.config import get_settings
 from app.core.ids import new_request_no, payload_hash
 from app.db.models.access import Deployment
 from app.db.models.enums import (
+    ApprovalStatus,
     DeploymentStatus,
     ProjectEnv,
     RequestStatus,
     RequestType,
+    UserRole,
 )
-from app.db.models.workflow import OpRequest, Task
+from app.db.models.workflow import Approval, OpRequest, Task
 from app.db.repositories.deployments import DeploymentRepository
 from app.db.repositories.projects import ProjectRepository
 from app.mcp.schemas import (
@@ -76,15 +79,18 @@ async def _query_deployment(params: QueryDeploymentInput, ctx: ToolContext) -> d
 
 
 async def _next_change_no(session: AsyncSession, now: datetime) -> str:
-    """按天分配变更单号；咨询锁避免并发取到同一序号。"""
+    """按天分配变更单号；咨询锁 + 最大序号，删除历史行后也不会撞唯一约束。"""
     await session.execute(select(func.pg_advisory_xact_lock(func.hashtext("op_requests:change_no"))))
     prefix = f"CHG-{now:%Y%m%d}-"
-    used = await session.scalar(
-        select(func.count())
-        .select_from(OpRequest)
-        .where(OpRequest.request_no.like(f"{prefix}%"))
+    numbers = await session.scalars(
+        select(OpRequest.request_no).where(OpRequest.request_no.like(f"{prefix}%"))
     )
-    return new_request_no(now, int(used or 0) + 1, prefix="CHG")
+    max_seq = 0
+    for request_no in numbers:
+        suffix = str(request_no).rsplit("-", 1)[-1]
+        if suffix.isdigit():
+            max_seq = max(max_seq, int(suffix))
+    return new_request_no(now, max_seq + 1, prefix="CHG")
 
 
 async def _create_change_request(
@@ -161,6 +167,21 @@ async def _create_change_request(
     ctx.session.add(change)
     await ctx.session.flush()
 
+    # 变更单必须同步生成待审批单，否则任务会永久停在 pending_approval
+    settings = get_settings()
+    ctx.session.add(
+        Approval(
+            request_id=change.id,
+            task_id=task_uuid,
+            status=ApprovalStatus.PENDING,
+            required_role=(
+                UserRole.OWNER if risk >= PROD_RISK else UserRole.MAINTAINER
+            ),
+            expires_at=now + timedelta(hours=settings.approval_ttl_hours),
+        )
+    )
+    await ctx.session.flush()
+
     return {
         "change_id": change.id,
         "request_no": change.request_no,
@@ -175,7 +196,10 @@ async def _trigger_deploy(params: TriggerDeployInput, ctx: ToolContext) -> dict[
         ctx.session, project_id=params.project_id, actor_id=ctx.actor_id, code="deploy.trigger"
     )
 
-    change = await ctx.session.get(OpRequest, params.change_id)
+    # 行锁串行化同一变更单的并发触发，避免重复部署
+    change = await ctx.session.scalar(
+        select(OpRequest).where(OpRequest.id == params.change_id).with_for_update()
+    )
     if change is None or change.type != RequestType.DEPLOY:
         raise ToolFailure("NOT_FOUND", f"变更单 {params.change_id} 不存在")
     if change.project_id != params.project_id:
@@ -187,8 +211,33 @@ async def _trigger_deploy(params: TriggerDeployInput, ctx: ToolContext) -> dict[
             details={"change_id": change.id, "status": change.status.value},
         )
 
-    deployment = await DeploymentRepository(ctx.session).get(
-        params.project_id, params.service_name, ProjectEnv(params.env)
+    # 部署入参必须与已审批的变更单完全一致，防止"审批 A、执行 B"
+    payload = change.payload or {}
+    mismatched = {
+        field: {"approved": payload.get(field), "requested": value}
+        for field, value in (
+            ("service_name", params.service_name),
+            ("env", params.env),
+            ("version", params.version),
+        )
+        if payload.get(field) != value
+    }
+    if mismatched:
+        raise ToolFailure(
+            "CHANGE_PAYLOAD_MISMATCH",
+            f"变更单 {change.request_no} 的申请内容与本次部署入参不一致，拒绝执行",
+            details={"change_id": change.id, "mismatched": mismatched},
+        )
+
+    # 同一服务的部署记录也要加锁，避免不同变更单并发覆盖 current_version
+    deployment = await ctx.session.scalar(
+        select(Deployment)
+        .where(
+            Deployment.project_id == params.project_id,
+            Deployment.service_name == params.service_name,
+            Deployment.env == ProjectEnv(params.env),
+        )
+        .with_for_update()
     )
     if deployment is None:
         raise ToolFailure("NOT_FOUND", f"部署记录 {params.service_name}/{params.env} 不存在")

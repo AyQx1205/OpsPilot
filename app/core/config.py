@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import logging
 from enum import StrEnum
 from functools import lru_cache
 
-from pydantic import Field, ValidationError, field_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 
 class AppEnv(StrEnum):
@@ -68,7 +71,10 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = Field(default=60, ge=0)
 
     # ------------------------------ 安全 ------------------------------
-    admin_token: str = "dev-admin-token"
+    # 无可用默认值：本地/容器必须显式配置；测试环境由下方校验器注入固定值
+    admin_token: str = ""
+    # 是否接受可信请求头 X-User-Id（开发态简化方案）；docker 环境必须显式声明
+    allow_header_auth: bool = True
 
     # ------------------------------ LLM ------------------------------
     llm_mode: LLMMode = LLMMode.RULE
@@ -118,6 +124,28 @@ class Settings(BaseSettings):
     idempotency_ttl_seconds: int = Field(default=86400, ge=60)
     member_cache_ttl_seconds: int = Field(default=30, ge=0)
     project_cache_ttl_seconds: int = Field(default=60, ge=0)
+
+    @model_validator(mode="after")
+    def _harden_security(self) -> Settings:
+        """测试环境注入固定令牌；docker 环境禁止隐式启用默认令牌与裸头身份。"""
+        if self.app_env is AppEnv.TEST and not self.admin_token:
+            # 仅测试环境提供确定性令牌，避免每个用例重复传参
+            self.admin_token = "dev-admin-token"
+        if self.app_env is not AppEnv.DOCKER:
+            return self
+        if not self.admin_token or self.admin_token == "dev-admin-token":
+            raise ValueError("docker 环境必须显式设置非默认的 ADMIN_TOKEN")
+        if "allow_header_auth" not in self.model_fields_set:
+            raise ValueError(
+                "docker 环境必须显式声明 ALLOW_HEADER_AUTH=true/false，禁止依赖默认值"
+            )
+        if self.allow_header_auth:
+            # 演示用途必须显式开启；生产部署应关闭并接入真实鉴权
+            logger.warning(
+                "security.header_auth_enabled",
+                extra={"event": "security", "app_env": self.app_env.value},
+            )
+        return self
 
     @field_validator("log_level")
     @classmethod
@@ -170,6 +198,9 @@ def get_settings() -> Settings:
         if missing:
             hint = f"缺少必填环境变量：{', '.join(missing)}"
         else:
-            details = "; ".join(f"{err['loc'][0]}: {err['msg']}" for err in exc.errors())
+            details = "; ".join(
+                f"{err['loc'][0] if err['loc'] else 'config'}: {err['msg']}"
+                for err in exc.errors()
+            )
             hint = f"配置校验失败：{details}"
         raise RuntimeError(f"{hint}。请参考 .env.example 创建 .env 文件") from exc

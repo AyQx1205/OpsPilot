@@ -96,6 +96,29 @@ def _pick_draft_index(
     return None
 
 
+PROJECT_CODE_KEYS: tuple[str, ...] = ("project_code", "project.code", "code")
+
+
+def extract_project_code(values: dict[str, Any]) -> str | None:
+    """把澄清回答里的项目编码归一化，兼容用户/前端常见的三种键名。"""
+    for key in PROJECT_CODE_KEYS:
+        value = values.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def merge_clarification_slots(
+    slots: dict[str, Any], values: dict[str, Any]
+) -> dict[str, Any]:
+    """把项目编码等需求写入 slots；项目编码不进申请草稿 payload。"""
+    merged = dict(slots)
+    code = extract_project_code(values)
+    if code is not None:
+        merged["project_code"] = code
+    return merged
+
+
 def merge_clarification(
     drafts: list[RequestDraft], values: dict[str, Any]
 ) -> list[RequestDraft]:
@@ -210,9 +233,7 @@ async def clarify(state: OpsState) -> dict[str, Any]:
     )
     values = _extract_values(answer)
     drafts = merge_clarification(state.get("drafts", []), values)
-    slots = dict(state.get("slots", {}))
-    if isinstance(values.get("project_code"), str) and values["project_code"]:
-        slots["project_code"] = values["project_code"]
+    slots = merge_clarification_slots(dict(state.get("slots", {})), values)
     return {
         "drafts": drafts,
         "slots": slots,

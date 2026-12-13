@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import re
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -18,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 class Embedder(Protocol):
     dim: int
+    # 向量空间标识：用于隔离集合名，避免 Hash/API 向量混写
+    signature: str
 
     async def aembed_documents(self, texts: Sequence[str]) -> list[list[float]]: ...
 
@@ -33,6 +36,7 @@ class HashEmbedder:
 
     def __init__(self, dim: int = 256) -> None:
         self.dim = dim
+        self.signature = f"hash-{dim}"
 
     def _embed(self, text: str) -> list[float]:
         vector = [0.0] * self.dim
@@ -64,12 +68,22 @@ class OpenAIEmbedder:
             openai_api_key=settings.openai_api_key or "missing",
         )
         self.dim = settings.embedding_dim
+        self.signature = f"openai-{settings.embedding_model}-{settings.embedding_dim}"
 
     async def aembed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         return await self._client.aembed_documents(list(texts))
 
     async def aembed_query(self, text: str) -> list[float]:
         return await self._client.aembed_query(text)
+
+
+_COLLECTION_UNSAFE = re.compile(r"[^0-9a-zA-Z_]+")
+
+
+def vector_collection_name(base: str, embedder: Embedder) -> str:
+    """集合名绑定 embedder 标识，防止不同向量空间写入同一集合。"""
+    suffix = _COLLECTION_UNSAFE.sub("_", embedder.signature).strip("_")
+    return f"{base}_{suffix}" if suffix else base
 
 
 def build_embedder(settings: Settings) -> Embedder:
