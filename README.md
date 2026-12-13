@@ -1,232 +1,649 @@
 # OpsPilot
 
-基于 **LangGraph + MCP** 的智能 DevOps 自动化运维 Agent 平台。工程师用自然语言提出运维需求，Agent 完成意图理解、参数补全、规范检索、工具调用、确定性策略校验、人工审批和操作执行，并把全过程写入审计。
+[![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg)](https://fastapi.tiangolo.com/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-0.6%2B-1c3d5a.svg)](https://langchain-ai.github.io/langgraph/)
+[![MCP](https://img.shields.io/badge/MCP-streamable--http-6b4fbb.svg)](https://modelcontextprotocol.io/)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-支持三类业务：测试环境资源申请、项目权限申请、部署变更申请。初期对接自建的模拟资源/权限/部署系统，不连接真实云厂商。
+基于 **LangGraph + MCP** 的智能 DevOps 运维 Agent 平台。工程师用自然语言提出运维需求，系统完成意图理解、参数补全、规范检索、工具取证、确定性策略校验、人工审批与操作执行，并把全过程写入审计与 Trace。
 
-## 当前进度
+> **项目状态**：`v0.1.0`，功能完整演示版。对接的是自建模拟资源 / 权限 / 部署系统，**不连接真实云厂商或生产环境**。开发进度与阶段验收记录见 [PLAN.md](PLAN.md)，开发总纲见 [MAIN.md](MAIN.md)。
 
-| 阶段 | 内容 | 状态 |
+---
+
+## 目录
+
+- [1. 项目简介](#1-项目简介)
+- [2. 核心特性](#2-核心特性)
+- [3. 系统架构](#3-系统架构)
+- [4. 技术栈](#4-技术栈)
+- [5. 目录结构](#5-目录结构)
+- [6. 快速开始](#6-快速开始)
+- [7. 配置说明](#7-配置说明)
+- [8. 使用示例](#8-使用示例)
+- [9. API 参考](#9-api-参考)
+- [10. MCP 工具服务](#10-mcp-工具服务)
+- [11. 知识库与混合检索](#11-知识库与混合检索)
+- [12. 异步执行、缓存与可观测性](#12-异步执行缓存与可观测性)
+- [13. 数据库与迁移](#13-数据库与迁移)
+- [14. 测试与质量](#14-测试与质量)
+- [15. Docker Compose 部署](#15-docker-compose-部署)
+- [16. 评测](#16-评测)
+- [17. 安全说明](#17-安全说明)
+- [18. 已知限制](#18-已知限制)
+- [19. 故障排查](#19-故障排查)
+- [20. 参与贡献](#20-参与贡献)
+- [21. 许可证](#21-许可证)
+
+---
+
+## 1. 项目简介
+
+OpsPilot 面向企业研发运维场景，支持三类可演示的业务：
+
+| 业务 | 示例需求 | 典型风险 |
 |---|---|---|
-| 一 | 项目初始化与基础架构（配置、日志、异常、身份、健康检查、Compose） | ✅ 已完成 |
-| 二 | 数据库与模拟业务系统（13 张表、Alembic、仓储、种子数据、只读查询 API） | ✅ 已完成 |
-| 三 | LangChain + LangGraph（LLM 抽象、12 节点状态机、Postgres 检查点） | ✅ 已完成 |
-| 四 | RAG 知识库（12 篇规范、BM25 + Milvus 混合检索、检索评测） | ✅ 已完成 |
-| 五 | MCP 工具服务（FastMCP + streamable-http、10 个工具、越权/幂等/审计、gather 接入真实工具） | ✅ 已完成 |
-| 六 | 策略引擎与人工审批（6 条规则 + fail-closed、审批 API、执行幂等台账、审批超时） | ✅ 已完成 |
-| 七 | Redis + Celery（worker/beat、触发方式切换、幂等键、分布式锁、只读缓存） | ✅ 已完成 |
-| 八 | Langfuse、评测与交付（Trace、27 场景评测、完整 compose、演示脚本） | ✅ 已完成 |
+| 测试环境资源申请 | “帮我给项目 A 申请一台 2 核 4G 的测试服务器” | 配额超限、跨项目占用 |
+| 项目权限申请 | “给 erin 开通项目 B 的部署权限，只到月底” | 越级授权、重复授权 |
+| 部署变更申请 | “把项目 B 的 order-service 部署到 staging，版本 v1.4.2” | 版本不可用、变更窗口、prod 缺回滚版本 |
 
-详细设计见 `docs/`，开发进度与阶段验收记录见 [PLAN.md](PLAN.md)，完整技术讲解见 [docs/technical-guide.md](docs/technical-guide.md)。
+设计遵循五条原则：
 
-## 技术栈
+1. **确定性优先**：所有高风险判定由纯 Python 策略引擎完成，LLM 只负责理解与抽取，**不得绕过策略**。
+2. **人在环路**：高风险操作必须经人工审批，未经审批不得执行；恢复工作流不会重复执行已完成的副作用。
+3. **幂等与可重试**：写工具强制幂等键，任务执行有台账，重复投递与恢复重试不会产生双份副作用。
+4. **可审计**：业务记录、审批、执行台账、审计日志与任务事件形成可追溯链路。
+5. **失败关闭（fail-closed）**：证据缺失、策略异常、依赖不可用时默认拒绝，而不是放行。
 
-FastAPI · Pydantic v2 · SQLAlchemy 2.0(async) · PostgreSQL · Redis · LangChain · LangGraph · MCP · BM25 · Milvus · Celery · Langfuse · pytest · Docker Compose
+## 2. 核心特性
 
-## 本地启动
+| 能力 | 实现要点 | 代码位置 |
+|---|---|---|
+| 需求理解与参数补全 | 规则 / OpenAI 兼容两种 LLM 实现，结构化输出，最多 `MAX_CLARIFY_ROUNDS` 轮追问 | `app/agent/llm/`、`app/agent/nodes/understanding.py` |
+| 工作流编排 | LangGraph `StateGraph` + 条件边 + Postgres Checkpointer + interrupt/resume | `app/agent/graph.py`、`app/agent/runner.py` |
+| 知识检索 | BM25（jieba 分词）+ Milvus 向量 + RRF 融合 + 规则加权 | `app/rag/` |
+| 工具取证与执行 | 独立 MCP Server，10 个工具，双层身份校验 | `app/mcp/` |
+| 确定性策略引擎 | 配额 / 权限 / 项目归属 / 风险 / 审批 / 窗口 / 重复申请 六条规则 | `app/services/policy_engine.py` |
+| 审批与幂等 | 审批 CAS、执行台账、任务级分布式锁、提交幂等键 | `app/services/workflow_service.py` |
+| 异步与缓存 | Celery worker/beat，Redis 锁 / 幂等 / 只读缓存 | `app/worker/`、`app/services/` |
+| 观测 | Langfuse Trace（无 key 自动降级为 Noop） | `app/observability/tracing.py` |
 
-前置：Python 3.12+、Docker。
+## 3. 系统架构
+
+```mermaid
+flowchart LR
+    U[工程师] -->|自然语言| API[FastAPI API]
+    API -->|提交任务| Q[[Celery / BackgroundTasks]]
+    Q --> G[LangGraph 工作流]
+    G --> L[LLM 理解与抽取]
+    G --> R[BM25 + Milvus 检索]
+    G --> P[确定性策略引擎]
+    G -->|中断等待| A[人工审批]
+    A -->|恢复| G
+    G -->|工具调用| M[MCP Server]
+    M --> DB[(PostgreSQL)]
+    M --> S[模拟资源/权限/部署]
+    API --> DB
+    API --> RD[(Redis)]
+    Q --> RD
+    G -.Trace.-> LF[Langfuse]
+```
+
+**组件职责**
+
+| 组件 | 职责 |
+|---|---|
+| API 服务 | 任务提交 / 状态查询 / 审批 / 申请与执行记录查询；探针与元信息 |
+| Agent Runtime | 意图识别、参数补全、知识检索、工具取证、策略校验、执行与回读 |
+| MCP Server | 独立进程暴露 10 个工具，负责参数校验、身份与项目校验、幂等、审计 |
+| 策略引擎 | 纯函数规则集，输出 `allow` / `need_approval` / `deny`、风险等级与引用条款 |
+| 模拟业务系统 | 资源池、配额、项目成员、权限、部署版本，全部为本地造数 |
+
+更完整的选型与工作流说明见 [docs/architecture.md](docs/architecture.md) 与 [docs/workflow.md](docs/workflow.md)；工作流图见 [docs/graph.png](docs/graph.png)。
+
+## 4. 技术栈
+
+| 层次 | 技术 | 用途 |
+|---|---|---|
+| 运行时 | Python 3.12+、asyncio | 服务与工作流运行时 |
+| Web | FastAPI、Pydantic v2、Uvicorn | HTTP 接口、参数校验、应用工厂模式 |
+| 编排 | LangChain、LangGraph | 模型接入、结构化输出、状态机、中断恢复 |
+| 工具协议 | MCP（FastMCP，streamable-http） | 工具服务端与客户端会话 |
+| 数据 | PostgreSQL 16、SQLAlchemy 2.0 async、asyncpg、Alembic | 业务数据、审计、迁移 |
+| 缓存与任务 | Redis 7、Celery 5 | 分布式锁、幂等键、只读缓存、异步执行与定时扫描 |
+| 检索 | BM25（rank-bm25 + jieba）、Milvus（Lite / standalone） | 关键词与向量混合检索 |
+| 观测 | Langfuse | LLM / Agent Trace（可选） |
+| 工具链 | pytest、pytest-asyncio、pytest-cov、ruff、mypy | 测试与静态检查 |
+| 部署 | Docker、Docker Compose | 一键启动完整栈 |
+
+## 5. 目录结构
+
+```text
+OpsPilot/
+├── app/
+│   ├── api/               # FastAPI 依赖、路由汇总、v1 业务路由
+│   ├── agent/             # LLM 适配、提示词、节点、状态机、执行入口
+│   ├── core/              # 配置、日志、异常、身份、Redis、时钟、ID、平台兼容
+│   ├── db/                # 连接层、ORM 模型、仓储、LangGraph Checkpointer
+│   ├── mcp/               # 工具契约、MCP Server（guard/tools）、MCP Client
+│   ├── observability/     # Langfuse 接入与降级
+│   ├── rag/               # 文档加载、切分、BM25、Milvus、混合检索
+│   ├── schemas/           # API DTO 与三类申请 payload 契约
+│   ├── services/          # 策略引擎、工作流、任务、缓存/锁/幂等、种子数据
+│   ├── worker/            # Celery 应用与任务
+│   └── main.py            # 应用工厂入口
+├── knowledge/             # 四类运维规范（resource / permission / deploy / security）
+├── evals/                 # 端到端评测场景与检索评测集、指标报告
+├── scripts/               # 种子、ingest、评测、图导出、审批超时、演示脚本
+├── tests/                 # unit（纯函数/路由）与 integration（依赖 PG/Redis/Milvus）
+├── migrations/            # Alembic 迁移
+├── docker/                # Dockerfile
+├── docs/                  # 架构、数据库、工作流、MCP、安全边界、技术讲解
+├── docker-compose.yml
+├── pyproject.toml
+└── .env.example
+```
+
+## 6. 快速开始
+
+### 6.1 前置要求
+
+- Python **3.12+**（本地验证环境为 3.13.7；Docker 镜像固定 `python:3.12-slim`）
+- Docker 24+ 与 Docker Compose v2
+- Windows / Linux / macOS。Windows 下 Celery worker 必须使用 `--pool=solo`
+
+### 6.2 创建环境并安装依赖
 
 ```powershell
-# 1. 依赖（建议虚拟环境）
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -U pip
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
 
-# 2. 配置
+> POSIX 环境把 `.\.venv\Scripts\python.exe` 换成 `.venv/bin/python` 即可，下文同理。
+
+### 6.3 生成配置文件
+
+```powershell
 Copy-Item .env.example .env
+```
 
-# 3. 基础设施（宿主端口 15432 / 16379，避免与本机已装的 PostgreSQL:5432、Redis:6379 冲突）
+本地开发可直接使用示例值；**Docker 部署必须替换默认密钥**，见 [7.9 环境差异与强制校验](#79-环境差异与强制校验)。
+
+> 单进程演示建议在 `.env` 中设置 `TASK_TRIGGER=inline`。`.env.example` 默认是 `celery`，此时必须同时启动 worker/beat，否则提交任务会返回 `503 BROKER_UNAVAILABLE`。
+
+### 6.4 启动基础设施
+
+```powershell
 docker compose up -d postgres redis
+```
 
-# 4. 建表与种子数据（种子幂等，可重复执行）
+宿主端口映射为 `15432`（PostgreSQL）与 `16379`（Redis），避免与本机已安装的 5432/6379 冲突。
+
+### 6.5 初始化数据库与演示数据
+
+```powershell
 .\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe scripts\seed_demo.py
+```
 
-# 5. 构建知识库索引（BM25 + 向量，幂等）
+种子数据是确定性的、可重复执行的幂等 Upsert。`scripts\seed_demo.py` 与 `POST /api/v1/admin/seed` 共用同一套逻辑。
+
+### 6.6 构建知识库索引
+
+```powershell
 .\.venv\Scripts\python.exe scripts\ingest_kb.py
+```
 
-# 6. 启动 MCP 工具服务（独立进程，默认 127.0.0.1:8001/mcp）
+索引落在 `data/bm25_index.json` 与 `data/milvus.db`（Milvus Lite 单文件）。
+
+### 6.7 启动服务
+
+MCP 工具服务（独立进程，默认 `127.0.0.1:8001`）：
+
+```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.mcp.server.app:create_http_app --factory --reload --port 8001
+```
 
-# 7. 启动主应用（应用工厂模式，必须带 --factory）
+主应用（应用工厂模式，必须带 `--factory`，默认 `127.0.0.1:8000`）：
+
+```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --reload
-
-# 8. 异步执行（TASK_TRIGGER=celery 时需要；Windows 必须 --pool=solo）
-.\.venv\Scripts\celery.exe -A app.worker.celery_app:celery_app worker --pool=solo --loglevel=info
-.\.venv\Scripts\celery.exe -A app.worker.celery_app:celery_app beat --loglevel=info
-
-# 9. 验证
-curl http://127.0.0.1:8000/healthz
-curl http://127.0.0.1:8000/readyz
-curl -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 ```
 
-> `TASK_TRIGGER=inline` 时不需要 worker/beat，工作流在 API 进程的 BackgroundTasks 里执行（测试与单机演示用）；`=celery` 时 API 只投递消息，图由 worker 执行。
+需要 Celery 时（`TASK_TRIGGER=celery`）：
 
-## 当前可用接口
+```powershell
+.\.venv\Scripts\celery.exe -A app.worker.celery_app:celery_app worker --pool=solo --loglevel=info
+.\.venv\Scripts\celery.exe -A app.worker.celery_app:celery_app beat --loglevel=info
+```
 
-| 方法 | 路径 | 说明 | 鉴权 |
+### 6.8 验证
+
+```powershell
+curl.exe http://127.0.0.1:8000/healthz
+curl.exe http://127.0.0.1:8000/readyz
+curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
+```
+
+交互式接口文档：<http://127.0.0.1:8000/docs>
+
+## 7. 配置说明
+
+配置由 `pydantic-settings` 统一管理，优先级：**进程环境变量 > `.env` 文件 > 代码默认值**。必填项缺失或取值非法时，服务在启动阶段直接失败并指出变量名（见 `app/core/config.py`）。
+
+### 7.1 应用与日志
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `APP_NAME` | `OpsPilot` | 服务名 |
+| `APP_VERSION` | `0.1.0` | 版本号，写入 `/api/v1/meta` |
+| `APP_ENV` | `local` | `local` / `docker` / `test`，影响安全校验与默认行为 |
+| `API_PREFIX` | `/api/v1` | 业务接口统一前缀 |
+| `DEBUG` | `false` | 仅记录告警；应用强制 `debug=False`，避免调试页绕过统一异常信封 |
+| `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL` |
+| `LOG_JSON` | `true` | `true` 输出单行 JSON，`false` 输出可读文本 |
+
+### 7.2 数据库与缓存
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `DATABASE_URL` | **必填** | 必须为 `postgresql+asyncpg://...` |
+| `DB_ECHO` | `false` | 输出 SQL |
+| `DB_POOL_SIZE` | `5` | 连接池大小（1–50） |
+| `DB_MAX_OVERFLOW` | `5` | 池溢出上限（0–50） |
+| `DB_CONNECT_TIMEOUT` | `5` | 连接超时（秒） |
+| `REDIS_URL` | **必填** | `redis://` 或 `rediss://` |
+| `REDIS_KEY_PREFIX` | `opspilot` | 键前缀，避免与其他项目共用实例时冲突 |
+| `CACHE_TTL_SECONDS` | `60` | 只读缓存 TTL；`0` 表示停用缓存（不写永久键） |
+
+### 7.3 安全
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `ADMIN_TOKEN` | 空 | 管理接口令牌（请求头 `X-Admin-Token`）。**空值即关闭管理接口**；Docker 环境必须显式设置非默认值 |
+| `ALLOW_HEADER_AUTH` | `true` | 是否接受可信头 `X-User-Id`（开发态简化方案）。Docker 环境必须显式声明 |
+
+### 7.4 LLM 与向量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `LLM_MODE` | `rule` | `rule` 确定性规则实现（测试/评测）；`openai` 兼容端点 |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | 兼容 OpenAI 的端点 |
+| `OPENAI_API_KEY` | 空 | 为空时 `openai` 模式会降级为规则实现并告警 |
+| `OPENAI_MODEL` | `gpt-4o-mini` | 模型名 |
+| `LLM_TIMEOUT_SECONDS` | `30` | 单次调用超时 |
+| `EMBEDDING_MODE` | `hash` | `hash` 确定性伪向量（离线可用）；`openai` 真实语义向量 |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | `openai` 模式使用的模型 |
+| `EMBEDDING_DIM` | `1024` | 向量维度；与 Milvus 集合维度不一致时会拒绝使用 |
+| `VECTOR_DB_URI` | `./data/milvus.db` | Milvus Lite 文件路径，或 standalone 的 `http://host:19530` |
+| `VECTOR_DB_COLLECTION` | `opspilot_knowledge` | 集合基名；实际集合会按 embedding 类型隔离 |
+
+> 注意：环境变量名**不能**使用 `MILVUS_URI`——`pymilvus` 会在 import 期自动读取它并按 HTTP 地址解析，传本地文件路径会直接报错。
+
+### 7.5 MCP
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `MCP_SERVER_URL` | `http://127.0.0.1:8001/mcp` | MCP streamable-http 地址 |
+| `MCP_SERVICE_TOKEN` | `dev-mcp-token` | 服务身份令牌（`Authorization: Bearer ...`），只证明调用方是主应用/Worker |
+| `MCP_USER_TOKEN_SECRET` | `dev-mcp-user-secret` | 用户身份令牌 HMAC 密钥；主应用签发、MCP 独立验签。Docker 环境必须非默认 |
+| `MCP_USER_TOKEN_TTL_SECONDS` | `300` | 用户令牌有效期（30–3600 秒） |
+| `MCP_TIMEOUT_SECONDS` | `10` | MCP 调用超时 |
+
+### 7.6 策略、审批与工作流
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `APPROVAL_TTL_HOURS` | `24` | 审批单有效期（1–168 小时） |
+| `MAX_CLARIFY_ROUNDS` | `2` | 参数追问上限（0–5） |
+| `DUPLICATE_WINDOW_HOURS` | `24` | 重复申请回溯窗口 |
+| `BUSINESS_TIMEZONE` | `Asia/Shanghai` | 变更窗口判定时区 |
+| `AGENT_RECURSION_LIMIT` | `25` | 单次图执行节点跳转上限，防条件边死循环 |
+
+### 7.7 异步任务与缓存
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `TASK_TRIGGER` | `inline` | `inline` 用 FastAPI BackgroundTasks；`celery` 投递到 worker |
+| `CELERY_QUEUE` | `opspilot` | Celery 队列名 |
+| `APPROVAL_SCAN_SECONDS` | `300` | beat 扫描审批超时的间隔（30–3600 秒） |
+| `TASK_LOCK_TTL_SECONDS` | `300` | 任务级分布式锁 TTL |
+| `IDEMPOTENCY_TTL_SECONDS` | `86400` | 提交幂等键 TTL |
+| `MEMBER_CACHE_TTL_SECONDS` | `30` | 项目成员缓存 TTL；`0` 表示停用 |
+| `PROJECT_CACHE_TTL_SECONDS` | `60` | 项目详情缓存 TTL；`0` 表示停用 |
+
+### 7.8 仅 Docker Compose 使用
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `opspilot` | 数据库初始化参数 |
+| `POSTGRES_PORT` / `REDIS_PORT` | `15432` / `16379` | 宿主端口映射 |
+| `API_PORT` / `MCP_PORT` / `MILVUS_PORT` | `8000` / `8001` / `19530` | 宿主端口映射 |
+
+### 7.9 环境差异与强制校验
+
+| 行为 | `local` | `test` | `docker` |
 |---|---|---|---|
-| GET | `/healthz` `/readyz` | 存活 / 就绪探针 | 无 |
-| GET | `/api/v1/meta` | 版本与运行模式 | 无 |
-| GET | `/api/v1/users` | 用户列表（分页） | `X-User-Id` |
-| GET | `/api/v1/projects` `/projects/{id}` | 项目列表 / 详情 | `X-User-Id` |
-| GET | `/api/v1/projects/{id}/members` | 项目成员 | `X-User-Id` |
-| GET | `/api/v1/projects/{id}/quotas` | 配额 limit / used / remaining | `X-User-Id` |
-| GET | `/api/v1/resources` | 资源池（按项目/类型/状态过滤） | `X-User-Id` |
-| GET | `/api/v1/permissions` | 权限授予记录（`active_only` 过滤过期） | `X-User-Id` |
-| GET | `/api/v1/deployments` | 部署记录与可用版本 | `X-User-Id` |
-| POST | `/api/v1/tasks` | 提交运维需求，202 + 异步执行工作流 | `X-User-Id` |
-| GET | `/api/v1/tasks/{id}` | 任务状态与中断载荷（澄清 / 审批） | `X-User-Id` |
-| POST | `/api/v1/tasks/{id}/clarify` | 补充参数后恢复工作流 | `X-User-Id` |
-| GET | `/api/v1/tasks/{id}/requests` `/executions` | 任务的申请单 / 工具执行台账 | `X-User-Id` |
-| GET | `/api/v1/requests` `/requests/{id}` | 申请记录（仅本人参与的项目） | `X-User-Id` |
-| GET | `/api/v1/approvals` `/approvals/{id}` | 审批记录 / 详情 | `X-User-Id` |
-| POST | `/api/v1/approvals/{id}/approve` `/reject` | 审批通过 / 拒绝（重复处理 409） | `X-User-Id` |
-| POST | `/api/v1/admin/seed` | 幂等灌入模拟数据 | `X-Admin-Token` |
-| POST | `/api/v1/admin/reset` | 清空流程/审计数据（保留主数据） | `X-Admin-Token` |
+| `ADMIN_TOKEN` | 可用开发值 | 自动注入固定值 | **必须非默认值**，否则启动失败 |
+| `MCP_USER_TOKEN_SECRET` | 可用开发值 | 可用开发值 | **必须非默认值**，否则启动失败 |
+| `ALLOW_HEADER_AUTH` | 默认开启 | 默认开启 | **必须显式声明** `true`/`false` |
+| 裸头身份 | 允许（开发态） | 允许（测试） | 由 `ALLOW_HEADER_AUTH` 决定 |
 
-接口文档：http://127.0.0.1:8000/docs
+生产部署前至少完成：替换 `ADMIN_TOKEN` 与 `MCP_USER_TOKEN_SECRET`、关闭 `ALLOW_HEADER_AUTH` 并接入真实鉴权（详见 [docs/security-boundary.md](docs/security-boundary.md)）。
 
-> 使用应用工厂而非模块级 `app` 变量，是为了让测试能注入独立配置，避免 import 阶段强制读取环境变量。
+## 8. 使用示例
 
-## 目录结构
-
-```
-app/
-  api/            接口层（deps 依赖、router 汇总、v1 各业务路由）
-  agent/          LLM 适配、提示词、12 个节点、状态机、执行入口 runner
-  mcp/            工具契约（schemas）、MCP Server（守卫/工具/FastMCP 装配）、MCP 客户端
-  rag/            知识加载与切分、BM25、Milvus、RRF 混合检索
-  core/           配置、日志、异常、身份、Redis 封装、时钟、ID、平台兼容
-  db/             连接层、ORM 模型、仓储、LangGraph 检查点
-  observability/  Langfuse Trace 接入（无 key 自动降级）
-  services/       策略引擎、工作流、任务调度、缓存/锁/幂等、种子数据
-  worker/         Celery 应用与任务（run_workflow / expire_approvals）
-  schemas/        API DTO 与三类申请单 payload 契约
-knowledge/        四类运维规范（resource / permission / deploy / security），带条款号
-evals/            27 个端到端评测场景 + 指标报告（report.md）；另有检索评测用例
-docs/             架构、数据库、工作流、MCP 工具设计、工作流图（graph.png）
-scripts/          种子数据、知识库 ingest、检索/端到端评测、图导出、审批超时、演示脚本
-tests/            unit（纯函数/路由）/ integration（依赖 PG、Redis、Milvus）
-```
-
-工作流图：`docs/graph.png`（由 `python scripts/export_graph.py` 生成）。
-
-审批超时：`python scripts/expire_approvals.py --resume`；celery 模式下由 beat 每 `APPROVAL_SCAN_SECONDS` 自动执行。
-
-## MCP 工具服务
-
-独立的 MCP Server 进程（`streamable-http`，默认 `http://127.0.0.1:8001/mcp`），用官方 `mcp` SDK 的 FastMCP 实现，暴露 10 个工具：
-
-| 域 | 工具 |
-|---|---|
-| 资源 | `query_resource`、`check_quota`、`create_resource_request`（写） |
-| 权限 | `query_project_members`、`check_permission`、`grant_permission`（写） |
-| 部署 | `query_deployment`、`create_change_request`（写）、`trigger_deploy`（写） |
-| 审计 | `query_operation_history` |
-
-防护要点：
-
-1. **双层鉴权**：传输层校验 `Authorization: Bearer ${MCP_SERVICE_TOKEN}`；业务层每个工具强制 `actor`，服务端独立查库校验"该用户是不是该项目成员、有没有这个权限码"，不信任主应用传来的 `project_id`。
-2. **不信任直接调用**：`trigger_deploy` 要求 `change_id` 已处于 `approved`，即使模型被诱导直接调工具也会被拒（`CHANGE_NOT_APPROVED`）。
-3. **写工具幂等**：必须带 `idempotency_key`，同键重放返回首次结果（`meta.replayed=true`），不会产生第二条副作用；台账落在 `audit_logs` 并用 `pg_advisory_xact_lock` 串行化。
-4. **统一返回**：`{ok, data, error, meta}`，失败也走正常返回，Agent 侧统一处理；错误码见 [docs/mcp-tools.md](docs/mcp-tools.md)。
-
-Agent 的 `gather` 节点已接入真实只读工具（配额、部署、成员、已有权限），失败只降级为"无上下文"并告警，不阻断主流程。
+### 8.1 提交需求 → 审批 → 执行
 
 ```powershell
-# 单独验证 MCP 服务
-curl -X POST http://127.0.0.1:8001/mcp -H "Authorization: Bearer dev-mcp-token" -H "Content-Type: application/json" -d "{}"
-# 401 说明令牌校验生效；正常调用请用 MCP 客户端（见 tests/integration/test_mcp_protocol.py）
+# 1) 提交需求（X-User-Id 为模拟身份；生产应替换为真实鉴权）
+curl.exe -X POST http://127.0.0.1:8000/api/v1/tasks `
+  -H "Content-Type: application/json" `
+  -H "X-User-Id: 2" `
+  -d '{"input_text":"帮我给项目 A 申请一台 2 核 4G 的测试服务器","project_id":1,"client_request_id":"demo-0001"}'
+
+# 2) 查询任务（可能返回 waiting_input / waiting_approval）
+curl.exe -H "X-User-Id: 2" http://127.0.0.1:8000/api/v1/tasks/<task_id>
+
+# 3) 审批通过
+curl.exe -X POST http://127.0.0.1:8000/api/v1/approvals/<approval_id>/approve `
+  -H "Content-Type: application/json" -H "X-User-Id: 1" -d '{"comment":"已核对规范"}'
+
+# 4) 查看执行台账与申请单
+curl.exe -H "X-User-Id: 2" http://127.0.0.1:8000/api/v1/tasks/<task_id>/executions
+curl.exe -H "X-User-Id: 2" http://127.0.0.1:8000/api/v1/tasks/<task_id>/requests
 ```
 
-## 知识库与检索
-
-- 语料：`knowledge/` 下 12 篇 Markdown，按 `## 章节 / ### 条款` 切成 81 个片段，条款号（如 `RS-001#3.2`）可直接引用。
-- 索引：BM25（jieba 分词，落盘到 `data/bm25_index.json`）+ Milvus 向量（默认 Lite 单文件 `data/milvus.db`）。
-- 融合：两路各取 top20，RRF 融合后叠加规则加权（条款号命中 +1.0、标题命中 +0.3、类目匹配 +0.2）。
-- 降级：Milvus 不可用时自动退化为纯 BM25 并打告警，不阻断主流程。
+完整的三条业务演示（含审批与结果汇总）见 `scripts/demo.ps1`：
 
 ```powershell
-python scripts\ingest_kb.py          # 重建索引（upsert 幂等）
-python scripts\ingest_kb.py --no-vectors
-python scripts\eval_retrieval.py     # hit@3 / MRR，低于 0.8 退出码非 0
-```
-
-## 异步任务、观测与评测
-
-**触发方式**（`TASK_TRIGGER`）：
-
-| 模式 | 说明 |
-|---|---|
-| `inline` | FastAPI `BackgroundTasks` 内执行工作流，无需 worker（测试/单机） |
-| `celery` | API 只投递消息，`worker` 执行图；`beat` 每 5 分钟扫描审批超时 |
-
-```powershell
-# celery 模式（Windows 必须 --pool=solo）
-.\.venv\Scripts\celery.exe -A app.worker.celery_app:celery_app worker --pool=solo --loglevel=info
-.\.venv\Scripts\celery.exe -A app.worker.celery_app:celery_app beat --loglevel=info
-```
-
-**Langfuse**：配置 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 后，`runner` 会把 LangChain 回调注入图执行，
-一个任务在 Langfuse 中呈现为 `trace → 节点 chain → LLM generation` 树，metadata 带 `task_id`/`user_id`/`project_id`。
-未配置时自动降级为空实现，**不发起任何网络请求**，测试与本地开发不需要 Langfuse。
-
-**评测**（确定性，无需数据库/网络）：
-
-```powershell
-.\.venv\Scripts\python.exe scripts\run_eval.py          # 27 场景，写 evals/report.md
-.\.venv\Scripts\python.exe scripts\eval_retrieval.py    # 检索 hit@3 / MRR
-```
-
-报告指标：意图识别、项目解析、申请类型、关键槽位、缺失参数、策略决策、风险等级、首个阻断码。
-口径为 `LLM_MODE=rule`（规则实现），证据与时间由场景给定，因此结果可复现。
-
-**覆盖率**：
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q --cov=app --cov-report=term-missing --cov-report=html
-```
-
-## 部署与演示
-
-```powershell
-# 完整栈（api + mcp + worker + beat + postgres + redis）
-docker compose up -d --build
-docker compose exec api python -m alembic upgrade head
-docker compose exec api python scripts/seed_demo.py
-docker compose exec api python scripts/ingest_kb.py   # 构建 BM25/向量索引（与 worker 共享 appdata 卷）
-
-# 可选：Milvus standalone（默认用容器内 Milvus Lite 文件，无需额外容器）
-docker compose --profile milvus up -d
-# 同时把 .env 的 VECTOR_DB_URI 设为 http://milvus:19530
-
-# 端到端演示：资源申请 → 权限申请 → 部署变更（各含审批与执行）
 powershell -File scripts\demo.ps1
-powershell -File scripts\demo.ps1 -SkipDeploy    # 跳过受变更窗口约束的部署业务
+powershell -File scripts\demo.ps1 -SkipDeploy   # 跳过受变更窗口约束的部署业务
 ```
 
-> 部署变更受变更窗口约束（工作日 10:00–18:00，每月最后一个工作日冻结）。窗口外执行演示时，
-> 第三条业务会被策略拒绝并打印 `OUT_OF_CHANGE_WINDOW`，这是**预期行为**，脚本不会失败。
+### 8.2 任务状态
 
-## 错误响应约定
+| 状态 | 含义 |
+|---|---|
+| `queued` | 已受理，等待执行 |
+| `running` | 工作流执行中 |
+| `waiting_input` | 参数不足，等待用户补充后 `POST /tasks/{id}/clarify` |
+| `waiting_approval` | 等待人工审批，`pending` 中带审批单与风险等级 |
+| `succeeded` | 执行完成，`result.verified` 表示回读校验结果 |
+| `failed` | 失败，`error_code` 区分策略拒绝、审批拒绝、超时、执行异常等 |
+| `cancelled` | 已取消 |
+
+### 8.3 错误响应
 
 所有错误统一为：
 
 ```json
-{ "code": "QUOTA_EXCEEDED", "message": "...", "request_id": "...", "details": {} }
+{
+  "code": "QUOTA_EXCEEDED",
+  "message": "项目配额不足",
+  "request_id": "9f2c…",
+  "details": {}
+}
 ```
 
-`request_id` 取自请求头 `X-Request-Id`（缺省自动生成），并回写到响应头，与日志一一对应。
+`request_id` 取自请求头 `X-Request-Id`（缺省自动生成）并回写响应头，与结构化日志一一对应。MCP 工具使用 `{ok, data, error, meta}` 信封，错误码见 [docs/mcp-tools.md](docs/mcp-tools.md)。
 
-## 安全说明（开发态）
+## 9. API 参考
 
-- 身份使用可信请求头 `X-User-Id`，管理员接口另需 `X-Admin-Token`。**这是开发态简化方案**，生产必须替换为 JWT/OIDC。
-- 密钥只来自环境变量，`.env` 不入库。
-- 模拟系统与生产环境隔离：全部数据为本地造数，不含真实凭据。
+统一前缀 `/api/v1`（探针除外）。分页接口返回 `{items, total, limit, offset}`。
 
-## 明确不做
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/healthz` | 无 | 存活探针，不依赖外部组件 |
+| GET | `/readyz` | 无 | 就绪探针，检查 PostgreSQL 与 Redis |
+| GET | `/api/v1/meta` | 无 | 版本、环境、LLM/Embedding 模式、Langfuse 状态 |
+| GET | `/api/v1/users` | 用户身份 | 用户列表 |
+| GET | `/api/v1/projects`、`/projects/{id}` | 用户身份 | 项目列表 / 详情 |
+| GET | `/api/v1/projects/{id}/members` | 用户身份 | 项目成员 |
+| GET | `/api/v1/projects/{id}/quotas` | 用户身份 | 配额 limit / used / remaining |
+| GET | `/api/v1/resources` | 用户身份 | 资源池，可按项目/类型/状态过滤 |
+| GET | `/api/v1/permissions` | 用户身份 | 权限授予记录（`active_only` 可过滤过期） |
+| GET | `/api/v1/deployments` | 用户身份 | 部署记录与可用版本 |
+| POST | `/api/v1/tasks` | 用户身份 | 提交需求，`202` + 异步执行 |
+| GET | `/api/v1/tasks/{id}` | 用户身份 | 任务状态、`pending` 中断载荷、结果 |
+| POST | `/api/v1/tasks/{id}/clarify` | 用户身份 | 补充参数并恢复工作流（仅 `waiting_input`） |
+| GET | `/api/v1/tasks/{id}/requests` | 用户身份 | 任务产生的申请单 |
+| GET | `/api/v1/tasks/{id}/executions` | 用户身份 | 工具执行台账 |
+| GET | `/api/v1/requests`、`/requests/{id}` | 用户身份 | 申请记录（仅本人参与的项目） |
+| GET | `/api/v1/approvals`、`/approvals/{id}` | 用户身份 | 审批记录 / 详情 |
+| POST | `/api/v1/approvals/{id}/approve` | 用户身份 | 审批通过（重复处理 `409`，自审批 `403`） |
+| POST | `/api/v1/approvals/{id}/reject` | 用户身份 | 审批拒绝 |
+| POST | `/api/v1/admin/seed` | `X-Admin-Token` | 幂等灌入模拟数据 |
+| POST | `/api/v1/admin/reset` | `X-Admin-Token` | 清空流程与审计数据，保留主数据 |
 
-前端页面、SSE/WebSocket 流式、双人复核、真实 K8s/云厂商接入、多租户、组织架构树、审批流程编排、LLM 重排、K8s 部署清单。
+OpenAPI 文档：`http://127.0.0.1:8000/docs`（`/openapi.json`）。
+
+## 10. MCP 工具服务
+
+MCP Server 是独立进程，使用官方 `mcp` SDK 的 FastMCP 实现，传输方式为 `streamable-http`，默认监听 `http://127.0.0.1:8001/mcp`，暴露 10 个工具：
+
+| 域 | 工具 | 类型 |
+|---|---|---|
+| 资源 | `query_resource`、`check_quota` | 只读 |
+| 资源 | `create_resource_request` | 写 |
+| 权限 | `query_project_members`、`check_permission` | 只读 |
+| 权限 | `grant_permission` | 写 |
+| 部署 | `query_deployment`、`create_change_request` | 只读 / 写 |
+| 部署 | `trigger_deploy` | 写 |
+| 审计 | `query_operation_history` | 只读 |
+
+**身份模型（两层）**
+
+1. **服务身份**：传输层校验 `Authorization: Bearer ${MCP_SERVICE_TOKEN}`，只证明调用方是 OpsPilot 主应用或 Worker。
+2. **用户身份**：主应用为每次工具调用签发短期 HMAC 用户令牌（`sub`、`tool`、`iat`、`exp`、`jti`、`aud`、`iss`），MCP Server 用共享密钥独立验签；令牌绑定具体工具，读工具的令牌不能用于写工具。
+
+**关键约束**
+
+- 服务端不信任调用方传入的 `project_id` 与 `actor` 关系，一律重新查库校验成员关系与能力（`app/mcp/server/guard.py`）。
+- 写工具必须带 `idempotency_key`；同 actor、同入参重放返回首次结果（`meta.replayed=true`），换人或换参返回 `IDEMPOTENCY_KEY_REUSED`。
+- `trigger_deploy` 要求变更单已 `approved`，且执行入参必须与已审批的 `payload` 完全一致（`CHANGE_PAYLOAD_MISMATCH` 拒绝），避免“审批 A、执行 B”。
+
+```powershell
+# 单独启动 MCP 服务
+.\.venv\Scripts\python.exe -m uvicorn app.mcp.server.app:create_http_app --factory --port 8001
+
+# 无令牌访问应返回 401
+curl.exe -X POST http://127.0.0.1:8001/mcp -H "Content-Type: application/json" -d "{}"
+```
+
+工具契约与错误码见 [docs/mcp-tools.md](docs/mcp-tools.md)。
+
+## 11. 知识库与混合检索
+
+- **语料**：`knowledge/` 下四类运维规范（资源、权限、部署、安全），按 `## 章节 / ### 条款` 切分，条款号（如 `RS-001#3.2`）可直接引用。
+- **检索**：BM25（jieba 分词，索引落盘 `data/bm25_index.json`）+ Milvus 向量，各取 top-N 后 RRF 融合，并叠加条款号 / 标题 / 类目规则加权。
+- **新鲜度**：索引文件带 manifest（版本 + 知识库指纹），语料变化会自动重建；损坏或缺失同样重建。
+- **一致性**：集合按 embedding 类型隔离，维度与当前 embedder 不一致时拒绝使用；ingest 会清理已删除文档的旧向量。
+- **降级**：向量不可用时退化为纯 BM25 并记录 `vector_reason`，不阻断主流程；`EMBEDDING_MODE=hash` 是词项哈希，不具备语义能力，真实语义检索需 `openai` 模式。
+
+```powershell
+python scripts\ingest_kb.py              # 构建 BM25 + 向量（幂等）
+python scripts\ingest_kb.py --no-vectors # 仅重建 BM25
+python scripts\eval_retrieval.py         # hit@3 / MRR，低于阈值退出码非 0
+```
+
+## 12. 异步执行、缓存与可观测性
+
+**触发方式**（`TASK_TRIGGER`）
+
+| 模式 | 行为 | 适用场景 |
+|---|---|---|
+| `inline` | FastAPI BackgroundTasks 内执行工作流 | 测试、单机演示 |
+| `celery` | API 只投递消息，worker 执行图，beat 定时扫描审批超时 | 类生产部署 |
+
+**Redis 用途**
+
+| 键前缀 | 用途 |
+|---|---|
+| `{prefix}:lock:task:*` | 任务级互斥（token + Lua 释放，故障时降级放行） |
+| `{prefix}:idem:client_request:*` | 提交幂等快路径，数据库唯一约束兜底 |
+| `{prefix}:cache:*` | 项目 / 成员只读缓存，写操作与 seed/reset 主动失效 |
+
+**Langfuse**：配置 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 后，任务在 Langfuse 中呈现为 `trace → 节点 chain → LLM generation` 树，metadata 带 `task_id` / `user_id` / `project_id`；未配置时自动降级，不发起网络请求。
+
+## 13. 数据库与迁移
+
+- 业务表 13 张：`users`、`projects`、`project_members`、`resources`、`resource_quotas`、`permissions`、`deployments`、`tasks`、`task_events`、`op_requests`、`approvals`、`executions`、`audit_logs`。
+- LangGraph Checkpointer 表（`checkpoints` 等）由 `AsyncPostgresSaver` 在运行时创建。
+- 枚举使用 `VARCHAR + CHECK` 约束；关键唯一约束包括 `uq_permission_active`、`uq_approval_pending`、`executions.idempotency_key`。
+
+```powershell
+python -m alembic upgrade head      # 应用迁移
+python -m alembic check             # 检查模型与迁移是否漂移
+python -m alembic downgrade base    # 回滚
+```
+
+表结构与字段说明见 [docs/database.md](docs/database.md)。
+
+## 14. 测试与质量
+
+```powershell
+# 单元测试（不依赖数据库与 Redis）
+.\.venv\Scripts\python.exe -m pytest -q -m "not integration"
+
+# 全量测试（集成测试需要 PG/Redis；会自动创建 opspilot_test 库并执行迁移）
+docker compose up -d postgres redis
+.\.venv\Scripts\python.exe -m pytest -q
+
+# 覆盖率
+.\.venv\Scripts\python.exe -m pytest -q --cov=app --cov-report=term-missing --cov-report=html
+
+# 静态检查
+.\.venv\Scripts\ruff check .
+.\.venv\Scripts\mypy app
+```
+
+约定：
+
+- 测试分为 `unit` 与 `integration`，集成测试通过 `-m integration` 选择；测试库 `opspilot_test` 与开发库隔离，每个用例前清理数据。
+- 新增行为必须有对应回归用例；涉及并发/状态机的修改需要覆盖竞争路径。
+- `ruff` 规则集见 `pyproject.toml`（`E,F,I,UP,B,SIM,ASYNC`，行宽 100）；`mypy` 开启 `disallow_untyped_defs`。
+
+## 15. Docker Compose 部署
+
+| 服务 | 说明 |
+|---|---|
+| `postgres` / `redis` | 基础设施，带健康检查 |
+| `migrate` | 一次性执行 `alembic upgrade head`，完成后退出 |
+| `mcp-server` | MCP 工具服务（8001） |
+| `api` | 主应用（8000） |
+| `worker` | Celery worker（`--concurrency=2`） |
+| `beat` | Celery beat，按 `APPROVAL_SCAN_SECONDS` 扫描审批超时 |
+| `etcd` / `minio` / `milvus` | 可选，`--profile milvus` 时启用 |
+
+**部署步骤**
+
+```powershell
+# 1) 准备密钥（Docker 环境强制非默认值）
+#    在 .env 中设置：
+#    ADMIN_TOKEN=<随机字符串>
+#    MCP_USER_TOKEN_SECRET=<随机字符串>
+#    ALLOW_HEADER_AUTH=true   # 仅演示；生产应设为 false 并接入真实鉴权
+
+# 2) 启动完整栈（migrate 会自动执行迁移）
+docker compose up -d --build
+
+# 3) 初始化演示数据与知识库（api 与 worker 共享 appdata 卷）
+docker compose exec api python scripts/seed_demo.py
+docker compose exec api python scripts/ingest_kb.py
+
+# 4) 可选：Milvus standalone
+docker compose --profile milvus up -d
+#    并把 VECTOR_DB_URI 设为 http://milvus:19530
+```
+
+验收与运维建议：
+
+- `docker compose ps` 确认 `migrate` 为 `exited (0)`，其余服务为 `healthy`。
+- API 与 MCP 均暴露健康检查；`beat` 依赖 Redis，worker 依赖 PostgreSQL / Redis / MCP。
+- 数据卷：`pgdata`、`redisdata`、`appdata`（BM25 与 Milvus Lite，api/worker 共享）。
+- 生产环境还应：关闭 `ALLOW_HEADER_AUTH`、替换 `MCP_SERVICE_TOKEN`、在网关层补限流与 TLS、为 Milvus 使用 standalone 或托管实例。
+
+## 16. 评测
+
+```powershell
+python scripts\run_eval.py          # 27 个端到端场景，写入 evals/report.md
+python scripts\eval_retrieval.py    # 检索 hit@3 / MRR
+```
+
+- 端到端评测覆盖意图识别、项目解析、申请类型、关键槽位、缺失参数、策略决策、风险等级与首个阻断码。
+- 评测口径为 `LLM_MODE=rule`（确定性规则实现）+ 场景化证据 + 冻结时间，因此**结果可复现**，但不代表线上大模型的真实效果。
+- 检索评测以条款命中为口径，低于阈值时脚本以非 0 退出；报告见 [evals/report.md](evals/report.md)。
+
+## 17. 安全说明
+
+**信任边界**
+
+| 边界 | 当前实现 | 生产要求 |
+|---|---|---|
+| 用户 → API | `X-User-Id` 可信头（`ALLOW_HEADER_AUTH`） | 替换为 JWT / OIDC，关闭可信头 |
+| API / Worker → MCP | 服务令牌 + 短时用户令牌（HMAC） | 定期轮换密钥，限制网络可达范围 |
+| MCP → 业务数据 | 服务端重新校验成员与能力 | 保持“不信任入参”的原则 |
+| 管理接口 | `X-Admin-Token`，恒定时间比较 | 独立鉴权体系与审计 |
+
+**已落实的控制**
+
+- 策略引擎 fail-closed：证据缺失、规则异常、未知决策一律拒绝建单。
+- 审批必达：未审批不得执行；自审批被拒绝；重复审批返回 `409`。
+- 幂等：写工具幂等键 + 执行台账 + 任务级锁，重试不产生双份副作用。
+- 越权防护：MCP 侧不信任 `project_id`/`actor`，按库内成员关系与能力校验。
+- 一致性防护：`trigger_deploy` 校验审批 payload 与执行入参一致并加行锁。
+- 审计：申请、审批、执行、工具调用与失败收尾均留痕。
+
+更完整的边界说明见 [docs/security-boundary.md](docs/security-boundary.md)。
+
+## 18. 已知限制
+
+- 身份仍为开发态方案（可信头 + 共享服务令牌），生产需接入 JWT/OIDC。
+- 模拟业务系统：不连接真实云厂商 / K8s，`trigger_deploy` 为同步模拟执行。
+- `EMBEDDING_MODE=hash` 不是语义向量；语义检索效果需切换 `openai` 并重新 ingest。
+- Milvus Lite 为单进程文件库：API 与 worker 同时写入会互相干扰，生产建议 standalone。
+- 审批粒度为整单：不支持部分通过、转交、加签与双人复核。
+- 未内置 CI：`ruff` / `mypy` / `pytest` / 覆盖率为本地命令，需在流水线中自行接入。
+- 评测数字来自规则实现与冻结场景，不能等同于线上模型指标。
+
+## 19. 故障排查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 启动报“docker 环境必须显式设置非默认的 ADMIN_TOKEN” | `.env` 仍是开发默认值 | 替换 `ADMIN_TOKEN` 后重启 |
+| 启动报“必须显式设置非默认的 MCP_USER_TOKEN_SECRET” | 未配置用户令牌密钥 | 设置随机值，主应用与 MCP 保持一致 |
+| 业务接口返回 `401` “未启用可信头身份” | `ALLOW_HEADER_AUTH=false` | 演示环境设为 `true`；生产接入真实鉴权 |
+| `docker compose up` 后 API 反复重启 | 缺少必填密钥或数据库未就绪 | `docker compose logs api`，确认 `migrate` 已成功 |
+| Windows 下 Celery 启动即崩 | Prefork 与 Windows 不兼容 | 使用 `--pool=solo` |
+| 部署任务提示 `OUT_OF_CHANGE_WINDOW` | 当前不在变更窗口（工作日 10:00–18:00） | 演示可加 `-SkipDeploy`，或以冻结时钟的集成测试验证成功路径 |
+| 检索结果缺少新条款 | 索引未重建 | 重新执行 `scripts/ingest_kb.py` |
+| 向量检索持续降级 | 集合为空 / 维度不一致 / Milvus 不可用 | 查看 `vector_reason` 日志，重新 ingest 或切换 standalone |
+| 端口被占用 | 本机已有 PostgreSQL 5432 / Redis 6379 | 使用默认映射 `15432` / `16379`，或调整 `.env` |
+| 管理接口 `403` | `ADMIN_TOKEN` 为空或请求头不匹配 | 配置令牌并携带 `X-Admin-Token` |
+
+## 20. 参与贡献
+
+1. 新建分支：`feat/<scope>`、`fix/<scope>`、`docs/<scope>`。
+2. 修改前先阅读相关模块与 `PLAN.md`，保持模块职责与错误码契约不变。
+3. 提交前运行：
+
+   ```powershell
+   .\.venv\Scripts\ruff check .
+   .\.venv\Scripts\mypy app
+   .\.venv\Scripts\python.exe -m pytest -q
+   ```
+
+4. PR 需说明：变更范围、影响的不变量（策略 / 审批 / 幂等 / 审计）、测试结果、回滚方式。
+5. 禁止提交真实密钥、生产数据与 `.env`；涉及数据库结构变更必须附 Alembic 迁移。
+6. 功能进度与阶段验收同步更新到 [PLAN.md](PLAN.md)。
+
+## 21. 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
+
+---
+
+**相关文档**：[架构](docs/architecture.md) · [数据库](docs/database.md) · [工作流](docs/workflow.md) · [MCP 工具](docs/mcp-tools.md) · [安全边界](docs/security-boundary.md) · [技术讲解](docs/technical-guide.md) · [开发进度](PLAN.md)
