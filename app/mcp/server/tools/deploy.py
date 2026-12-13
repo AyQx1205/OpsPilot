@@ -35,7 +35,9 @@ from app.mcp.server.guard import (
     ToolContext,
     ToolFailure,
     execute,
+    mark_request_executed,
     member_project_ids,
+    require_approved_request,
     require_capability,
     require_member,
 )
@@ -135,6 +137,12 @@ async def _create_change_request(
         raise ToolFailure("NOT_FOUND", f"任务 {params.task_id} 不存在")
     if task.user_id != ctx.actor_id:
         raise ToolFailure("PERMISSION_DENIED", "只能为自己名下的任务登记变更单")
+    if task.project_id != params.project_id:
+        raise ToolFailure(
+            "PERMISSION_DENIED",
+            "任务与变更单的项目不一致，拒绝登记",
+            details={"task_project_id": task.project_id, "project_id": params.project_id},
+        )
 
     payload = DeployPayload(
         service_name=params.service_name,
@@ -196,20 +204,16 @@ async def _trigger_deploy(params: TriggerDeployInput, ctx: ToolContext) -> dict[
         ctx.session, project_id=params.project_id, actor_id=ctx.actor_id, code="deploy.trigger"
     )
 
-    # 行锁串行化同一变更单的并发触发，避免重复部署
-    change = await ctx.session.scalar(
-        select(OpRequest).where(OpRequest.id == params.change_id).with_for_update()
+    # 行锁 + 独立复核申请单与审批记录：未审批、类型/项目/申请人不符都拒绝，
+    # 同时串行化同一变更单的并发触发，避免换幂等键重复部署
+    change = await require_approved_request(
+        ctx.session,
+        request_id=params.change_id,
+        actor_id=ctx.actor_id,
+        project_id=params.project_id,
+        request_type=RequestType.DEPLOY,
+        not_approved_code="CHANGE_NOT_APPROVED",
     )
-    if change is None or change.type != RequestType.DEPLOY:
-        raise ToolFailure("NOT_FOUND", f"变更单 {params.change_id} 不存在")
-    if change.project_id != params.project_id:
-        raise ToolFailure("PERMISSION_DENIED", "变更单不属于该项目")
-    if change.status != RequestStatus.APPROVED:
-        raise ToolFailure(
-            "CHANGE_NOT_APPROVED",
-            f"变更单 {change.request_no} 当前状态为 {change.status.value}，未通过审批不能部署",
-            details={"change_id": change.id, "status": change.status.value},
-        )
 
     # 部署入参必须与已审批的变更单完全一致，防止"审批 A、执行 B"
     payload = change.payload or {}
@@ -256,8 +260,7 @@ async def _trigger_deploy(params: TriggerDeployInput, ctx: ToolContext) -> dict[
     deployment.status = DeploymentStatus.SUCCESS
     deployment.last_deployed_at = now
     deployment.last_change_request_id = change.id
-    change.status = RequestStatus.SUCCEEDED
-    change.executed_at = now
+    mark_request_executed(change, now)
 
     return {
         "deployment_id": deployment.id,

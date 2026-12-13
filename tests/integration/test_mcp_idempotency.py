@@ -72,9 +72,20 @@ async def _fetchval(dsn: str, sql: str, *args: Any) -> Any:
         await conn.close()
 
 
-def _arguments(**overrides: Any) -> dict[str, Any]:
+RESOURCE_PAYLOAD = {
+    "resource_type": "vm",
+    "cpu": 4,
+    "memory_gb": 8,
+    "disk_gb": 100,
+    "count": 1,
+    "env": "staging",
+}
+
+
+def _arguments(request_id: int, **overrides: Any) -> dict[str, Any]:
     arguments: dict[str, Any] = {
         "actor": ALICE,
+        "request_id": request_id,
         "project_id": PROJ_A,
         "resource_type": "vm",
         "cpu": 4,
@@ -97,10 +108,19 @@ async def _allocated_count(dsn: str) -> Any:
     )
 
 
-async def test_same_actor_and_arguments_replays_once(mcp_env: Any, db_dsn: str) -> None:
+async def test_same_actor_and_arguments_replays_once(
+    mcp_env: Any, db_dsn: str, approved_request_factory: Any
+) -> None:
+    request_id = await approved_request_factory(
+        mcp_env,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="resource",
+        payload=RESOURCE_PAYLOAD,
+    )
     async with Caller() as caller:
-        first = await caller.call("create_resource_request", **_arguments())
-        replay = await caller.call("create_resource_request", **_arguments())
+        first = await caller.call("create_resource_request", **_arguments(request_id))
+        replay = await caller.call("create_resource_request", **_arguments(request_id))
 
     assert first["ok"] is True, first
     assert replay["ok"] is True, replay
@@ -109,10 +129,23 @@ async def test_same_actor_and_arguments_replays_once(mcp_env: Any, db_dsn: str) 
     assert await _allocated_count(db_dsn) == 3
 
 
-async def test_same_key_with_other_actor_is_rejected(mcp_env: Any, db_dsn: str) -> None:
+async def test_same_key_with_other_actor_is_rejected(
+    mcp_env: Any, db_dsn: str, approved_request_factory: Any
+) -> None:
+    request_id = await approved_request_factory(
+        mcp_env,
+        actor_id=BOB,
+        project_id=PROJ_A,
+        request_type="resource",
+        payload=RESOURCE_PAYLOAD,
+    )
     async with Caller() as caller:
-        first = await caller.call("create_resource_request", **_arguments(actor=BOB))
-        reused = await caller.call("create_resource_request", **_arguments(actor=CAROL))
+        first = await caller.call(
+            "create_resource_request", **_arguments(request_id, actor=BOB)
+        )
+        reused = await caller.call(
+            "create_resource_request", **_arguments(request_id, actor=CAROL)
+        )
 
     assert first["ok"] is True, first
     assert reused["ok"] is False, reused
@@ -139,11 +172,20 @@ async def test_same_key_with_other_actor_is_rejected(mcp_env: Any, db_dsn: str) 
 
 
 async def test_same_key_with_changed_arguments_is_rejected(
-    mcp_env: Any, db_dsn: str
+    mcp_env: Any, db_dsn: str, approved_request_factory: Any
 ) -> None:
+    request_id = await approved_request_factory(
+        mcp_env,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="resource",
+        payload=RESOURCE_PAYLOAD,
+    )
     async with Caller() as caller:
-        first = await caller.call("create_resource_request", **_arguments())
-        changed = await caller.call("create_resource_request", **_arguments(count=2))
+        first = await caller.call("create_resource_request", **_arguments(request_id))
+        changed = await caller.call(
+            "create_resource_request", **_arguments(request_id, count=2)
+        )
 
     assert first["ok"] is True, first
     assert changed["ok"] is False, changed

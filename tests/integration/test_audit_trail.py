@@ -24,7 +24,7 @@ from app.services.seed_service import seed_all
 pytestmark = pytest.mark.integration
 
 ALICE, BOB, DAVE = 1, 2, 4
-PROJ_A, PROJ_C = 1, 3
+PROJ_A, PROJ_B, PROJ_C = 1, 2, 3
 
 
 class Caller:
@@ -63,14 +63,14 @@ async def database(settings: Any, clean_db: None) -> Any:
         await db.dispose()
 
 
-async def _create_task(database: Database) -> uuid.UUID:
+async def _create_task(database: Database, project_id: int = PROJ_A) -> uuid.UUID:
     task_id = uuid.uuid4()
     async with database.session() as session:
         session.add(
             Task(
                 id=task_id,
                 user_id=BOB,
-                project_id=PROJ_A,
+                project_id=project_id,
                 input_text="审计回归",
                 status=TaskStatus.QUEUED,
             )
@@ -79,13 +79,13 @@ async def _create_task(database: Database) -> uuid.UUID:
 
 
 async def test_change_and_deploy_audits_carry_task_id(database: Database) -> None:
-    task_id = await _create_task(database)
+    task_id = await _create_task(database, project_id=PROJ_B)
     async with Caller() as caller:
         created = await caller.call(
             "create_change_request",
             actor=BOB,
             task_id=str(task_id),
-            project_id=PROJ_A,
+            project_id=PROJ_B,
             service_name="order-service",
             env="staging",
             version="v1.4.2",
@@ -123,8 +123,8 @@ async def test_change_and_deploy_audits_carry_task_id(database: Database) -> Non
     async with Caller() as caller:
         deployed = await caller.call(
             "trigger_deploy",
-            actor=ALICE,
-            project_id=PROJ_A,
+            actor=BOB,
+            project_id=PROJ_B,
             service_name="order-service",
             env="staging",
             version="v1.4.2",
@@ -160,11 +160,28 @@ async def test_rejected_attempt_is_audited(database: Database) -> None:
         assert audit.detail["error"]["code"] == "PERMISSION_DENIED"
 
 
-async def test_resource_audit_target_uses_ids(database: Database) -> None:
+async def test_resource_audit_target_uses_ids(
+    database: Database, approved_request_factory: Any
+) -> None:
+    request_id = await approved_request_factory(
+        database,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="resource",
+        payload={
+            "resource_type": "vm",
+            "cpu": 4,
+            "memory_gb": 8,
+            "disk_gb": 100,
+            "count": 1,
+            "env": "staging",
+        },
+    )
     async with Caller() as caller:
         created = await caller.call(
             "create_resource_request",
             actor=ALICE,
+            request_id=request_id,
             project_id=PROJ_A,
             resource_type="vm",
             cpu=4,

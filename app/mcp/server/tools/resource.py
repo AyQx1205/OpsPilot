@@ -6,11 +6,12 @@ from decimal import Decimal
 from typing import Any, cast
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import ValidationError
 from sqlalchemy import Numeric, select
 from sqlalchemy import cast as sa_cast
 
 from app.core import clock
-from app.db.models.enums import ProjectEnv, ResourceStatus, ResourceType, UserRole
+from app.db.models.enums import ProjectEnv, RequestType, ResourceStatus, ResourceType, UserRole
 from app.db.models.resources import Resource
 from app.db.repositories.projects import ProjectRepository
 from app.db.repositories.resources import ResourceRepository
@@ -25,11 +26,15 @@ from app.mcp.schemas import (
 from app.mcp.server.guard import (
     ToolContext,
     ToolFailure,
+    ensure_request_payload_matches,
     execute,
+    mark_request_executed,
     member_project_ids,
+    require_approved_request,
     require_capability,
     require_member,
 )
+from app.schemas.request_payload import validate_payload
 from app.services.quota_service import QuotaUsage, evaluate_request, list_quota_usage
 
 
@@ -129,6 +134,35 @@ async def _create_resource_request(
     role = await require_capability(
         ctx.session, project_id=params.project_id, actor_id=ctx.actor_id, code="resource.request"
     )
+    # 独立核验申请单：未审批、类型/项目/申请人不符、换幂等键重复执行都在此拒绝
+    request = await require_approved_request(
+        ctx.session,
+        request_id=params.request_id,
+        actor_id=ctx.actor_id,
+        project_id=params.project_id,
+        request_type=RequestType.RESOURCE,
+    )
+    try:
+        approved = validate_payload("resource", request.payload)
+    except ValidationError as exc:
+        raise ToolFailure(
+            "REQUEST_PAYLOAD_MISMATCH",
+            f"申请单 {request.request_no} 的 payload 非法，拒绝执行",
+            details={"request_id": request.id},
+        ) from exc
+    ensure_request_payload_matches(
+        request,
+        {
+            "resource_type": params.resource_type,
+            "cpu": params.cpu,
+            "memory_gb": params.memory_gb,
+            "disk_gb": params.disk_gb,
+            "count": params.count,
+            "env": params.env,
+        },
+        payload=approved,
+    )
+
     project = await ProjectRepository(ctx.session).get(params.project_id)
     if project is None:
         raise ToolFailure("NOT_FOUND", f"项目 {params.project_id} 不存在")
@@ -196,9 +230,11 @@ async def _create_resource_request(
     for resource in picked:
         resource.status = ResourceStatus.ALLOCATED
         resource.project_id = params.project_id
+    mark_request_executed(request, clock.now())
     await ctx.session.flush()
 
     return {
+        "request_id": request.id,
         "resource_ids": [resource.id for resource in picked],
         "codes": [resource.code for resource in picked],
         "project_id": params.project_id,
@@ -267,10 +303,11 @@ def register(server: FastMCP) -> None:
 
     @server.tool(
         name="create_resource_request",
-        description="按规格从可用池分配资源并绑定项目（写操作，需幂等键）。",
+        description="执行已审批通过的资源申请并分配资源（写操作，需幂等键与 request_id）。",
     )
     async def create_resource_request(
         actor: int,
+        request_id: int,
         project_id: int,
         resource_type: ResourceTypeName,
         cpu: float,
@@ -285,6 +322,7 @@ def register(server: FastMCP) -> None:
             CreateResourceRequestInput,
             {
                 "actor": actor,
+                "request_id": request_id,
                 "project_id": project_id,
                 "resource_type": resource_type,
                 "cpu": cpu,

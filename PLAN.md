@@ -684,3 +684,80 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 - 新增 [docs/technical-guide.md](technical-guide.md)：架构、模块职责、选型依据、业务流程实现路径、重点功能方案、部署运行注意事项、校验结论与已知限制。
 - README 部署步骤补充 `scripts/ingest_kb.py`，与镜像内容保持一致。
 
+---
+
+## 16. 第一轮优化：MCP 工具安全边界加固（2026-12-13）
+
+### 16.1 目标与范围
+
+只处理 MCP 写工具的安全边界：审批独立校验、申请单/项目/参数一致性、actor 身份绑定、并发与重复执行；不接入新模型、不新增业务功能、不做无关重构。
+
+### 16.2 发现的问题与修复
+
+| # | 问题 | 位置 | 修复 |
+|---|---|---|---|
+| 1 | `create_resource_request` 仅校验项目能力，未校验申请单与审批状态，可绕过审批直接分配资源 | `app/mcp/server/tools/resource.py` | 新增必填 `request_id`；统一 `require_approved_request` 复核类型/项目/申请人/任务归属/状态/审批记录；比对 payload；成功后置 `succeeded` |
+| 2 | `grant_permission` 同样缺少申请单/审批校验 | `app/mcp/server/tools/permission.py` | 同上；另比对目标用户名、codes 集合、到期时间；按目标加 advisory lock 防并发双插 |
+| 3 | `trigger_deploy` 只查 `op_requests.status`，不校验 `approvals`；任何持 `deploy.trigger` 的成员可消费他人变更单 | `app/mcp/server/tools/deploy.py` | 统一审批复核（`CHANGE_NOT_APPROVED`）+ 申请人绑定 + payload 一致性 + 行锁 |
+| 4 | `create_change_request` 未校验 task 与 project 归属一致 | `app/mcp/server/tools/deploy.py` | 增加 `task.project_id == project_id` 校验，拒绝跨项目建单 |
+| 5 | 同一申请单换幂等键可重复执行；授权并发可能撞唯一约束 | 资源/权限工具 | 申请单行锁 + 执行后置 `succeeded`；授权目标级 advisory lock |
+| 6 | Agent 权限执行按旧的未分键 `checks` 读取成员，导致被授权人解析失败 | `app/agent/nodes/execution.py` | 按 draft 下标读取 `"<index>:query_project_members"`，保留旧键兜底 |
+
+### 16.3 修改文件
+
+| 文件 | 职责 |
+|---|---|
+| `app/mcp/schemas.py` | 为资源/权限写工具增加必填 `request_id`；新增 `REQUEST_NOT_APPROVED`、`REQUEST_PAYLOAD_MISMATCH` 错误码 |
+| `app/mcp/server/guard.py` | 新增 `require_approved_request`、`ensure_request_payload_matches`、`mark_request_executed` |
+| `app/mcp/server/tools/resource.py` | 资源申请执行接入审批复核与参数比对 |
+| `app/mcp/server/tools/permission.py` | 权限申请执行接入审批复核、参数比对与目标级锁 |
+| `app/mcp/server/tools/deploy.py` | 部署执行接入审批复核与申请人绑定；变更单增加任务-项目一致性校验 |
+| `app/agent/nodes/execution.py` | 所有写步骤传递 `request_id`；修复权限目标按 draft 下标解析 |
+| `tests/conftest.py` | 新增 `approved_request_factory`，构造"任务 + 申请单 + 审批单"一致性数据 |
+| `tests/integration/test_mcp_security_boundary.py` | 新增 16 个安全边界用例 |
+| `tests/integration/test_mcp_tools.py`、`test_mcp_idempotency.py`、`test_mcp_deploy_contract.py`、`test_audit_trail.py` | 适配 `request_id` 与审批记录校验，补断言 |
+| `docs/mcp-tools.md` | 同步工具契约、错误码与测试策略 |
+
+### 16.4 核心设计
+
+1. **MCP 独立复核，不依赖工作流**：`require_approved_request` 在一个事务内锁定 `op_requests` 行，校验 `type`、`project_id`、`applicant_id`、`task.user_id`、`status=approved`，并要求该申请单的 `approvals` 全部为 `approved`。工作流 `assert_executable` 仍保留，但不再是唯一防线。
+2. **申请单即执行凭证**：资源/权限写工具必须传 `request_id`，部署必须传 `change_id`；执行参数逐字段与已审批 payload 比对，禁止"审批 A、执行 B"。
+3. **actor 绑定**：写操作要求 `actor == applicant_id == task.user_id`；即使调用方修改 actor 参数，也无法执行他人申请或任务，不能借此获得额外权限。
+4. **防重复执行**：审计幂等键（同键重放）→ 申请单行锁（同申请单并发串行）→ 申请单 `succeeded`（换键重放拒绝）三层防线；授权额外用目标级 advisory lock 防止并发插入。
+5. **失败方向 fail-closed**：类型/归属/审批/参数任一不一致即拒绝；拒绝尝试仍写入 `mcp.<tool>.rejected` 审计。
+
+### 16.5 测试结果（真实执行）
+
+| 命令 | 结果 |
+|---|---|
+| `pytest -q tests/unit` | **139 passed**（7.45s） |
+| `pytest -q tests/integration/test_mcp_security_boundary.py` | **16 passed**（5.32s） |
+| `pytest -q tests/integration/test_mcp_tools.py` | **14 passed**（4.83s） |
+| `pytest -q tests/integration/test_mcp_idempotency.py test_mcp_deploy_contract.py` | **8 passed**（2.86s） |
+| `pytest -q tests/integration/test_audit_trail.py test_workflow_concurrency.py` | **7 passed**（2.39s） |
+| `pytest -q tests/integration/test_graph_approval.py test_approval_api.py` | **14 passed**（10.69s） |
+| `pytest -q tests/integration/test_authz_regressions.py test_state_guard.py test_task_failure.py test_data_integrity.py` | **19 passed**（7.69s） |
+| `pytest -q tests/integration/test_graph_checkpointer.py test_redis_celery.py test_mcp_protocol.py` | **10 passed**（6.10s） |
+| `pytest -q tests/integration/test_retrieval.py test_rag_consistency.py test_rag_ingest_sync.py test_catalog_api.py test_admin_seed.py test_health.py` | **31 passed**（11.23s） |
+| `ruff check app tests` | All checks passed |
+| `mypy app` | Success: no issues found in 104 source files |
+
+集成测试合计 **119 passed**；与单元测试合计 **258 passed**，无失败。测试环境：Docker Compose 的 `opspilot-postgres` / `opspilot-redis`（15432/16379）。
+
+新增安全用例覆盖：未审批执行、申请单 approved 但审批单 pending/rejected、跨项目申请、他人申请、payload 篡改（规格/目标用户/权限码）、他人变更单、任务-项目不一致、换幂等键重复执行、并发同申请单仅执行一次。
+
+### 16.6 遗留问题
+
+1. **actor 仍是"声明身份"**：传输层只验证服务令牌，MCP 无法独立证明 end-user 身份。本轮通过"申请人 + 任务 owner"绑定消除了改 actor 带来的权限增益，但若要防止持有服务令牌的调用方读取他人审计/资源视图，仍需 JWT/OIDC 或逐用户签名（超出本轮范围）。
+2. **审批粒度为整单**：`approvals` 必须全部 approved，未支持部分审批/转交。
+3. **`create_change_request` 不做同任务同 payload 去重**：不同幂等键可登记多张内容相同的变更单，仍需审批，未构成本轮安全边界缺口。
+4. **Docker Desktop 在本机需每次 `docker desktop start`**：测试环境启动依赖本机 Docker 状态，不影响代码与测试结果。
+
+### 16.7 建议的人工验收
+
+1. 读 `app/mcp/server/guard.py` 的 `require_approved_request`：确认校验顺序与行锁范围。
+2. 读 `resource.py` / `permission.py` / `deploy.py` 的写工具入口：确认 `request_id`/`change_id` 必填与 payload 比对字段。
+3. 读 `tests/integration/test_mcp_security_boundary.py`：逐条核对未审批、越权、篡改、冒充、重复执行场景。
+4. 复跑：`docker desktop start` → `docker compose up -d postgres redis` → `pytest -q tests/integration/test_mcp_security_boundary.py`。
+5. 确认 `docs/mcp-tools.md` 的契约变更是否可接受（写工具新增 `request_id`）。
+

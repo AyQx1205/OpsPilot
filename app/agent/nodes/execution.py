@@ -57,17 +57,24 @@ def _task_uuid(value: Any) -> uuid.UUID | None:
     return None
 
 
-def _permission_target_id(state: OpsState, target_user: Any) -> int | None:
+def _permission_target_id(
+    state: OpsState, target_user: Any, draft_index: int | None = None
+) -> int | None:
     checks = (state.get("tool_context") or {}).get("checks") or {}
-    members = (checks.get("query_project_members") or {}).get("items") or []
-    for item in members:
-        if item.get("username") == target_user and isinstance(item.get("user_id"), int):
-            return int(item["user_id"])
+    sources = []
+    if draft_index is not None:
+        sources.append(checks.get(f"{draft_index}:query_project_members"))
+    # 兼容早期未按 draft 下标分键的写法
+    sources.append(checks.get("query_project_members"))
+    for source in sources:
+        for item in (source or {}).get("items") or []:
+            if item.get("username") == target_user and isinstance(item.get("user_id"), int):
+                return int(item["user_id"])
     return None
 
 
 def _step_arguments(
-    state: OpsState, draft: Any, request_id: int | None
+    state: OpsState, draft: Any, request_id: int | None, draft_index: int | None = None
 ) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
     """返回 (工具名, 入参, 预置错误)。"""
     tool = TOOL_BY_TYPE.get(draft["type"], "unknown")
@@ -76,10 +83,16 @@ def _step_arguments(
     project_id = state.get("project_id")
     if not isinstance(actor, int) or not isinstance(project_id, int):
         return tool, None, {"code": "EXECUTION_CONTEXT_MISSING", "message": "缺少执行所需的身份或项目"}
+    if request_id is None:
+        return tool, None, {
+            "code": "REQUEST_MISSING",
+            "message": "缺少已审批的申请单 ID，拒绝执行",
+        }
 
     if draft["type"] == "resource":
         return tool, {
             "actor": actor,
+            "request_id": request_id,
             "project_id": project_id,
             "resource_type": payload.get("resource_type", "vm"),
             "cpu": payload.get("cpu"),
@@ -90,7 +103,7 @@ def _step_arguments(
         }, None
 
     if draft["type"] == "permission":
-        target_id = _permission_target_id(state, payload.get("target_user"))
+        target_id = _permission_target_id(state, payload.get("target_user"), draft_index)
         if target_id is None:
             return tool, None, {
                 "code": "TARGET_NOT_MEMBER",
@@ -98,6 +111,7 @@ def _step_arguments(
             }
         args: dict[str, Any] = {
             "actor": actor,
+            "request_id": request_id,
             "project_id": project_id,
             "user_id": target_id,
             "codes": list(payload.get("codes") or []),
@@ -107,8 +121,6 @@ def _step_arguments(
         return tool, args, None
 
     if draft["type"] == "deploy":
-        if request_id is None:
-            return tool, None, {"code": "CHANGE_ID_MISSING", "message": "缺少变更单 ID"}
         return tool, {
             "actor": actor,
             "project_id": project_id,
@@ -129,7 +141,7 @@ def build_plan(state: OpsState) -> list[dict[str, Any]]:
     for index, draft in enumerate(state.get("drafts") or []):
         step_no = index + 1
         request_id = request_ids[index] if index < len(request_ids) else None
-        tool, args, error = _step_arguments(state, draft, request_id)
+        tool, args, error = _step_arguments(state, draft, request_id, index)
         key = make_idempotency_key(task_id, step_no, tool, args or {})
         if args is not None:
             args["idempotency_key"] = key

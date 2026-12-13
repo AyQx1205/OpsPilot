@@ -41,7 +41,7 @@ MCP 协议本身不定义终端用户身份传播机制。因此：
 }
 ```
 
-统一 `guard` 装饰器负责：Pydantic 入参校验（非法 → `INVALID_ARGUMENT`）→ actor 存在性/项目成员校验（→ `PERMISSION_DENIED`）→ 幂等（写工具）→ 审计 → 异常包装（未预期异常 → `INTERNAL_ERROR`，不泄露堆栈）。
+统一 `guard` 装饰器负责：Pydantic 入参校验（非法 → `INVALID_ARGUMENT`）→ actor 存在性/项目成员校验（→ `PERMISSION_DENIED`）→ 写工具的"已审批申请单"独立复核（类型/项目/申请人/任务归属/`approvals` 状态）→ 幂等（写工具）→ 审计 → 异常包装（未预期异常 → `INTERNAL_ERROR`，不泄露堆栈）。
 
 ## 3. 工具清单
 
@@ -75,21 +75,23 @@ MCP 协议本身不定义终端用户身份传播机制。因此：
 权限：项目成员。幂等：N/A。
 
 #### `create_resource_request`
-**写操作**。按规格分配资源（模拟：从 available 池中取一台匹配资源并置 allocated + 绑定项目）。
+**写操作**。执行一张**已审批通过**的资源申请单（模拟：从 available 池中取匹配资源并置 allocated + 绑定项目）。
 | 入参 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | actor | int | 是 | |
-| project_id | int | 是 | |
-| resource_type | str | 是 | |
-| cpu / memory_gb / disk_gb | number | 是 | |
-| count | int (1-5) | 是 | |
-| env | `staging`\|`prod` | 是 | prod 需更高权限 |
+| request_id | int | 是 | 已审批的资源申请单 ID |
+| project_id | int | 是 | 必须与申请单项目一致 |
+| resource_type | str | 是 | 必须与申请单 payload 一致 |
+| cpu / memory_gb / disk_gb | number | 是 | 必须与申请单 payload 一致 |
+| count | int (1-5) | 是 | 必须与申请单 payload 一致 |
+| env | `staging`\|`prod` | 是 | 必须与申请单 payload 一致；prod 需更高权限 |
 | idempotency_key | str | 是 | `{task_id}:{step}:{tool}:{hash}` |
 
-出参 `data`：`{resource_ids:[...], codes:["vm-stg-0007"], project_id}`。
+出参 `data`：`{request_id, resource_ids:[...], codes:["vm-stg-0007"], project_id}`。
 权限：actor 为 owner/maintainer/developer；`env=prod` 仅 owner/maintainer。
-幂等：同 key 直接返回首次结果（查 `executions` + 工具级 `resource_allocations.idem_key`）。
-错误：`NO_RESOURCE_AVAILABLE`、`QUOTA_EXCEEDED`、`PROJECT_ENV_MISMATCH`。
+审批门禁：申请单类型必须为 `resource`、状态 `approved`、`approvals` 全部 `approved`，且 `applicant_id` 与任务 `user_id` 都等于 actor；执行成功后在同事务内置为 `succeeded`。
+幂等：同 key 直接返回首次结果（`audit_logs` 台账）；同一申请单换 key 再次执行会被拒绝。
+错误：`REQUEST_NOT_APPROVED`、`REQUEST_PAYLOAD_MISMATCH`、`NO_RESOURCE_AVAILABLE`、`QUOTA_EXCEEDED`、`PROJECT_ENV_MISMATCH`。
 
 ### 3.2 权限管理
 
@@ -102,11 +104,17 @@ MCP 协议本身不定义终端用户身份传播机制。因此：
 权限：项目成员。用于策略引擎的"是否已有权限/避免重复授予"判定。
 
 #### `grant_permission`
-**写操作**。| 入参：`actor`, `project_id`, `user_id`, `codes[]`, `expires_at?`, `idempotency_key`。
-行为：校验 actor 具备 `perm.grant` 权限且目标用户是项目成员 → upsert `permissions`（活跃唯一约束，重复授予视为幂等成功）。
-出参：`{user_id, granted:[{code, expires_at, status}], skipped:[...]}`。
-权限：`perm.grant`（仅 owner/maintainer）；**不可授予高于自身的权限码**（角色级别比较）。
-错误：`PERMISSION_DENIED`、`INVALID_TARGET_USER`、`ESCALATION_FORBIDDEN`。
+**写操作**。执行一张**已审批通过**的权限申请单。
+| 入参 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| actor / request_id / project_id / user_id / codes / idempotency_key | | 是 | `request_id` 为已审批的权限申请单 |
+| expires_at | datetime \| null | 否 | 必须与申请单 payload 一致 |
+
+行为：校验 actor 具备 `perm.grant` 权限且目标用户是项目成员 → 复核申请单类型/项目/申请人/任务归属/`approvals` → 比对目标用户名、codes 集合与到期时间 → 按目标加事务级 advisory lock 后 upsert `permissions`（活跃唯一约束，重复授予视为幂等成功）。
+出参：`{request_id, user_id, granted:[{code, expires_at, status}], skipped:[...]}`。
+权限：`perm.grant`（仅 owner）；**不可授予高于自身的权限码**（角色级别比较）。
+审批门禁：申请单状态 `approved` 且 `approvals` 全部 `approved`；执行成功置 `succeeded`。
+错误：`REQUEST_NOT_APPROVED`、`REQUEST_PAYLOAD_MISMATCH`、`PERMISSION_DENIED`、`INVALID_TARGET_USER`、`ESCALATION_FORBIDDEN`。
 
 ### 3.3 部署管理
 
@@ -140,9 +148,9 @@ MCP 协议本身不定义终端用户身份传播机制。因此：
 | idempotency_key | str | 是 |
 
 出参：`{deployment_id, change_id, status:"success", accepted_version, previous_version}`。
-权限：`deploy.trigger`；且 `change_id` 必须为 approved 状态（工具内校验，防跳过审批）。
+权限：`deploy.trigger`；且 `change_id` 对应的申请单必须 `approved`、审批单全部 `approved`，申请人必须是 actor（工具内独立校验，防跳过审批与冒用他人变更单）。
 执行成功后把变更单置为 `succeeded` 并写 `executed_at`，同一变更单不能二次部署。
-错误：`CHANGE_NOT_APPROVED`、`DEPLOY_IN_PROGRESS`、`VERSION_NOT_AVAILABLE`。
+错误：`CHANGE_NOT_APPROVED`、`CHANGE_PAYLOAD_MISMATCH`、`DEPLOY_IN_PROGRESS`、`VERSION_NOT_AVAILABLE`。
 
 ### 3.4 审计管理
 
@@ -160,7 +168,7 @@ MCP 协议本身不定义终端用户身份传播机制。因此：
 | 时间窗口/冻结期 | ✅ | ❌ |
 | actor 是否有权操作该项目 | ✅ | ✅（独立查库，不信任入参） |
 | 是否可授予更高权限 | ✅ | ✅（ESCALATION_FORBIDDEN） |
-| 变更单是否已审批 | ✅ | ✅（CHANGE_NOT_APPROVED） |
+| 变更单是否已审批 | ✅ | ✅（独立复核申请单 + approvals + 申请人） |
 | 幂等与审计 | ✅ 应用侧记一次 | ✅ 工具侧记一次（双份，可交叉核对） |
 
 设计意图：LLM 只能"选择调用哪个工具"，不能"决定是否合法"。即使模型被诱导直接调 `trigger_deploy`，工具层也会因 `change_id` 未审批而拒绝。
@@ -178,7 +186,9 @@ MCP 协议本身不定义终端用户身份传播机制。因此：
 | ESCALATION_FORBIDDEN | 403 | 越级授权 | false |
 | VERSION_NOT_BUILDABLE | 409 | 版本不存在于可用清单 | false |
 | ROLLBACK_REQUIRED | 409 | prod 缺少回滚版本 | false |
-| CHANGE_NOT_APPROVED | 409 | 变更单未审批 | false |
+| CHANGE_NOT_APPROVED | 409 | 变更单未审批或审批记录不完整 | false |
+| REQUEST_NOT_APPROVED | 409 | 资源/权限申请单未审批或审批记录不完整 | false |
+| REQUEST_PAYLOAD_MISMATCH | 409 | 执行入参与已审批申请内容不一致 | false |
 | DEPLOY_IN_PROGRESS | 409 | 同服务同环境存在进行中部署 | false |
 | IDEMPOTENT_REPLAY | 200 | 幂等命中，返回首次结果 | false |
 | INTERNAL_ERROR | 500 | 未预期异常 | true |
@@ -188,8 +198,10 @@ MCP 协议本身不定义终端用户身份传播机制。因此：
 | 层级 | 方式 |
 |---|---|
 | 工具单测 | 内存 MCP 会话，直接 call_tool，覆盖合法/非法入参、越权、幂等重放 |
-| 越权测试 | actor 非项目成员调用 `create_resource_request` / `trigger_deploy` → `PERMISSION_DENIED` |
-| 绕过测试 | 未审批 `change_id` 调 `trigger_deploy` → `CHANGE_NOT_APPROVED`；构造伪造 project_id → `PERMISSION_DENIED` |
+| 越权测试 | actor 非项目成员调用 `create_resource_request` / `trigger_deploy` → `PERMISSION_DENIED`；actor 复用他人已审批申请 → `PERMISSION_DENIED` |
+| 绕过测试 | 未审批 `change_id` / `request_id` → `CHANGE_NOT_APPROVED` / `REQUEST_NOT_APPROVED`；申请单 approved 但审批单 pending 同样拒绝；构造伪造 project_id → `PERMISSION_DENIED` |
+| 篡改测试 | 执行参数与已审批 payload 不一致（规格、目标用户、权限码、版本等）→ `REQUEST_PAYLOAD_MISMATCH` / `CHANGE_PAYLOAD_MISMATCH` |
+| 重复执行测试 | 同申请单换幂等键二次执行 → `REQUEST_NOT_APPROVED`；并发两个不同幂等键只有一次成功 |
 | 幂等测试 | 同 `idempotency_key` 调两次，断言只产生一条资源分配记录且返回一致 |
 | 契约测试 | 断言 10 个工具的输入 schema 与 `client/schemas.py` 完全一致（防两端漂移） |
 | 协议冒烟 | 起真实 streamable-http server，客户端 `list_tools()` 返回 10 个工具，调用 1 个只读工具成功 |

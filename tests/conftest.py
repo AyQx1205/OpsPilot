@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import uuid
 from collections.abc import Iterator
 from contextlib import AsyncExitStack
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,14 @@ from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from app.core.config import AppEnv, Settings
+from app.db.models.enums import (
+    ApprovalStatus,
+    RequestStatus,
+    RequestType,
+    TaskStatus,
+    UserRole,
+)
+from app.db.models.workflow import Approval, OpRequest, Task
 from app.main import create_app
 from app.mcp.client.manager import MCPError
 from app.mcp.server.app import mcp
@@ -205,3 +215,66 @@ class McpCaller:
 def mcp_caller() -> type[McpCaller]:
     """返回 McpCaller 类，由用例自己 async with 打开会话。"""
     return McpCaller
+
+
+@pytest.fixture
+def approved_request_factory() -> Any:
+    """创建一张"已审批"的申请单（含任务与审批记录），供 MCP 写工具安全测试使用。"""
+
+    async def create(
+        database: Any,
+        *,
+        actor_id: int,
+        project_id: int,
+        request_type: str,
+        payload: dict[str, Any],
+        request_status: str = "approved",
+        approval_status: str = "approved",
+        task_user_id: int | None = None,
+        task_project_id: int | None = None,
+        risk_level: int = 2,
+    ) -> int:
+        task_id = uuid.uuid4()
+        now = datetime.now(UTC)
+        async with database.session() as session:
+            session.add(
+                Task(
+                    id=task_id,
+                    user_id=task_user_id if task_user_id is not None else actor_id,
+                    project_id=(
+                        task_project_id if task_project_id is not None else project_id
+                    ),
+                    input_text="MCP 安全边界测试任务",
+                    status=TaskStatus.WAITING_APPROVAL,
+                )
+            )
+            await session.flush()
+            request = OpRequest(
+                request_no=f"REQ-SEC-{uuid.uuid4().hex[:10]}",
+                task_id=task_id,
+                type=RequestType(request_type),
+                project_id=project_id,
+                applicant_id=actor_id,
+                payload=payload,
+                payload_hash=uuid.uuid4().hex,
+                status=RequestStatus(request_status),
+                risk_level=risk_level,
+                approval_required=True,
+                policy_report={"source": "test"},
+            )
+            session.add(request)
+            await session.flush()
+            session.add(
+                Approval(
+                    request_id=request.id,
+                    task_id=task_id,
+                    status=ApprovalStatus(approval_status),
+                    required_role=UserRole.MAINTAINER,
+                    expires_at=now + timedelta(hours=24),
+                    decided_at=None if approval_status == "pending" else now,
+                )
+            )
+            await session.flush()
+            return int(request.id)
+
+    return create

@@ -6,11 +6,12 @@ from datetime import datetime
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
-from sqlalchemy import select
+from pydantic import ValidationError
+from sqlalchemy import func, select
 
 from app.core import clock
 from app.db.models.access import Permission
-from app.db.models.enums import PermissionStatus
+from app.db.models.enums import PermissionStatus, RequestType
 from app.db.repositories.permissions import PermissionRepository
 from app.db.repositories.projects import MemberRepository
 from app.db.repositories.users import UserRepository
@@ -24,10 +25,14 @@ from app.mcp.server.guard import (
     ToolContext,
     ToolFailure,
     ensure_no_escalation,
+    ensure_request_payload_matches,
     execute,
+    mark_request_executed,
+    require_approved_request,
     require_capability,
     require_member,
 )
+from app.schemas.request_payload import validate_payload
 from app.services.permission_service import is_grant_active
 
 MAX_MEMBERS = 100
@@ -91,6 +96,15 @@ async def _grant_permission(params: GrantPermissionInput, ctx: ToolContext) -> d
     )
     ensure_no_escalation(role, params.codes)
 
+    # 独立核验申请单：未审批、类型/项目/申请人不符、换幂等键重复执行都在此拒绝
+    request = await require_approved_request(
+        ctx.session,
+        request_id=params.request_id,
+        actor_id=ctx.actor_id,
+        project_id=params.project_id,
+        request_type=RequestType.PERMISSION,
+    )
+
     target = await UserRepository(ctx.session).get(params.user_id)
     if target is None or not target.is_active:
         raise ToolFailure("INVALID_TARGET_USER", f"目标用户 {params.user_id} 不存在或已停用")
@@ -101,9 +115,47 @@ async def _grant_permission(params: GrantPermissionInput, ctx: ToolContext) -> d
             f"用户 {params.user_id} 不是项目 {params.project_id} 的成员，不能授权",
         )
 
+    try:
+        approved = validate_payload("permission", request.payload)
+    except ValidationError as exc:
+        raise ToolFailure(
+            "REQUEST_PAYLOAD_MISMATCH",
+            f"申请单 {request.request_no} 的 payload 非法，拒绝执行",
+            details={"request_id": request.id},
+        ) from exc
+    approved_expires: Any = approved.get("expires_at")
+    if isinstance(approved_expires, str):
+        try:
+            approved_expires = datetime.fromisoformat(approved_expires)
+        except ValueError:
+            # 保留原始字符串，后续比较必然与 datetime/None 不一致，按篡改拒绝
+            approved_expires = approved.get("expires_at")
+    ensure_request_payload_matches(
+        request,
+        {
+            "target_user": target.username,
+            "codes": sorted({str(code) for code in params.codes}),
+            "expires_at": params.expires_at,
+        },
+        payload={
+            **approved,
+            "codes": sorted({str(code) for code in approved.get("codes") or []}),
+            "expires_at": approved_expires,
+        },
+    )
+
     now = clock.now()
     if params.expires_at is not None and params.expires_at <= now:
         raise ToolFailure("INVALID_ARGUMENT", "expires_at 必须晚于当前时间")
+
+    # 同一目标的授权串行化，避免并发插入撞活跃唯一约束
+    await ctx.session.execute(
+        select(
+            func.pg_advisory_xact_lock(
+                func.hashtext(f"permission:{params.project_id}:{params.user_id}")
+            )
+        )
+    )
 
     granted: list[dict[str, Any]] = []
     skipped: list[str] = []
@@ -142,8 +194,14 @@ async def _grant_permission(params: GrantPermissionInput, ctx: ToolContext) -> d
             }
         )
 
+    mark_request_executed(request, clock.now())
     await ctx.session.flush()
-    return {"user_id": params.user_id, "granted": granted, "skipped": skipped}
+    return {
+        "request_id": request.id,
+        "user_id": params.user_id,
+        "granted": granted,
+        "skipped": skipped,
+    }
 
 
 def register(server: FastMCP) -> None:
@@ -191,10 +249,11 @@ def register(server: FastMCP) -> None:
 
     @server.tool(
         name="grant_permission",
-        description="为项目成员授予权限码（写操作，需幂等键）；禁止越级授权。",
+        description="执行已审批通过的权限申请并为项目成员授予权限码（写操作，需幂等键与 request_id）。",
     )
     async def grant_permission(
         actor: int,
+        request_id: int,
         project_id: int,
         user_id: int,
         codes: list[str],
@@ -206,6 +265,7 @@ def register(server: FastMCP) -> None:
             GrantPermissionInput,
             {
                 "actor": actor,
+                "request_id": request_id,
                 "project_id": project_id,
                 "user_id": user_id,
                 "codes": codes,

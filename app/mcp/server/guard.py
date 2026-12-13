@@ -19,6 +19,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -27,10 +28,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
 from app.db.models.audit import AuditLog
-from app.db.models.enums import ActorType, UserRole
+from app.db.models.enums import (
+    ActorType,
+    ApprovalStatus,
+    RequestStatus,
+    RequestType,
+    UserRole,
+)
 from app.db.models.projects import ProjectMember
 from app.db.models.users import User
-from app.db.models.workflow import OpRequest
+from app.db.models.workflow import Approval, OpRequest, Task
 from app.db.repositories.projects import MemberRepository
 from app.mcp.schemas import ERROR_CODES, ToolErrorInfo, ToolMeta, ToolResponse
 from app.mcp.server.database import session_scope
@@ -155,6 +162,114 @@ def ensure_no_escalation(actor_role: UserRole, codes: Sequence[str]) -> None:
                 f"角色 {actor_role.value} 不能授予 {code}（需要 {required.value}）",
                 details={"code": code, "required_role": required.value},
             )
+
+
+# ------------------------------ 已审批申请单 ------------------------------
+
+
+async def require_approved_request(
+    session: AsyncSession,
+    *,
+    request_id: int,
+    actor_id: int,
+    project_id: int,
+    request_type: RequestType,
+    not_approved_code: str = "REQUEST_NOT_APPROVED",
+) -> OpRequest:
+    """加载并锁定一张"已审批通过"的申请单。
+
+    工作流的 `assert_executable` 只是第一道闸门，MCP 侧必须独立复核：
+    申请单类型、项目归属、申请人、任务归属、申请单状态与 `approvals` 记录
+    必须同时满足；任何一项不一致都拒绝执行。行锁用于串行化同一申请单的
+    并发执行，避免换幂等键重复产生副作用。
+    """
+    request = await session.scalar(
+        select(OpRequest).where(OpRequest.id == request_id).with_for_update()
+    )
+    if request is None or request.type != request_type:
+        raise ToolFailure(
+            "NOT_FOUND",
+            f"申请单 {request_id} 不存在或类型不匹配",
+            details={"request_id": request_id, "expected_type": request_type.value},
+        )
+    if request.project_id != project_id:
+        raise ToolFailure(
+            "PERMISSION_DENIED",
+            "申请单不属于该项目，拒绝执行",
+            details={"request_id": request.id, "request_project_id": request.project_id},
+        )
+    if request.applicant_id != actor_id:
+        raise ToolFailure(
+            "PERMISSION_DENIED",
+            "只能执行自己名下的申请单，拒绝冒充他人",
+            details={"request_id": request.id, "applicant_id": request.applicant_id},
+        )
+    task = await session.get(Task, request.task_id)
+    if task is None or task.user_id != actor_id:
+        raise ToolFailure(
+            "PERMISSION_DENIED",
+            "申请单所属任务不属于该调用者",
+            details={"request_id": request.id, "task_id": str(request.task_id)},
+        )
+
+    status = RequestStatus(request.status)
+    if status != RequestStatus.APPROVED:
+        raise ToolFailure(
+            not_approved_code,
+            f"申请单 {request.request_no} 当前状态为 {status.value}，未通过审批不能执行",
+            details={"request_id": request.id, "status": status.value},
+        )
+
+    approvals = list(
+        (
+            await session.scalars(
+                select(Approval).where(Approval.request_id == request.id).order_by(Approval.id)
+            )
+        ).all()
+    )
+    blocked = [
+        ApprovalStatus(item.status).value
+        for item in approvals
+        if ApprovalStatus(item.status) != ApprovalStatus.APPROVED
+    ]
+    if not approvals or blocked:
+        raise ToolFailure(
+            not_approved_code,
+            f"申请单 {request.request_no} 缺少已通过的审批记录，拒绝执行",
+            details={"request_id": request.id, "approval_statuses": blocked},
+        )
+    return request
+
+
+def ensure_request_payload_matches(
+    request: OpRequest,
+    expected: dict[str, Any],
+    *,
+    payload: dict[str, Any] | None = None,
+    error_code: str = "REQUEST_PAYLOAD_MISMATCH",
+) -> None:
+    """执行入参必须与已审批 payload 一致，防止"审批 A、执行 B"。
+
+    `payload` 传入归一化后的申请内容；不传则直接使用申请单原始 payload。
+    """
+    approved = payload if payload is not None else (request.payload or {})
+    mismatched = {
+        field: {"approved": approved.get(field), "requested": value}
+        for field, value in expected.items()
+        if approved.get(field) != value
+    }
+    if mismatched:
+        raise ToolFailure(
+            error_code,
+            f"申请单 {request.request_no} 的申请内容与本次执行入参不一致，拒绝执行",
+            details={"request_id": request.id, "mismatched": mismatched},
+        )
+
+
+def mark_request_executed(request: OpRequest, now: datetime) -> None:
+    """执行成功时在同一事务内消费申请单，防止换幂等键重复执行。"""
+    request.status = RequestStatus.SUCCEEDED
+    request.executed_at = now
 
 
 # ------------------------------ 幂等与审计 ------------------------------

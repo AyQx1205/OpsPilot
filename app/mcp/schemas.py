@@ -34,6 +34,8 @@ ERROR_CODES: dict[str, bool] = {
     "ROLLBACK_REQUIRED": False,
     "CHANGE_NOT_APPROVED": False,
     "CHANGE_PAYLOAD_MISMATCH": False,
+    "REQUEST_NOT_APPROVED": False,
+    "REQUEST_PAYLOAD_MISMATCH": False,
     "DEPLOY_IN_PROGRESS": False,
     "IDEMPOTENT_REPLAY": False,
     "IDEMPOTENCY_KEY_REUSED": False,
@@ -109,6 +111,7 @@ class CheckQuotaInput(_ToolInput):
 
 
 class CreateResourceRequestInput(_ToolInput):
+    request_id: int = Field(gt=0, description="已审批通过的资源申请单 ID；服务端会独立核验审批状态")
     project_id: int = Field(gt=0)
     resource_type: ResourceTypeName
     cpu: float = Field(gt=0, le=128)
@@ -134,6 +137,7 @@ class CheckPermissionInput(_ToolInput):
 
 
 class GrantPermissionInput(_ToolInput):
+    request_id: int = Field(gt=0, description="已审批通过的权限申请单 ID；服务端会独立核验审批状态")
     project_id: int = Field(gt=0)
     user_id: int = Field(gt=0)
     codes: list[PermissionCodeName] = Field(min_length=1, max_length=20)

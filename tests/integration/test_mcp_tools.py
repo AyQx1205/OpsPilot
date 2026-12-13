@@ -168,6 +168,7 @@ async def test_invalid_arguments_are_rejected(mcp_env: Any) -> None:
         bad_count = await caller.call(
             "create_resource_request",
             actor=ALICE,
+            request_id=1,
             project_id=PROJ_A,
             resource_type="vm",
             cpu=4,
@@ -185,10 +186,25 @@ async def test_invalid_arguments_are_rejected(mcp_env: Any) -> None:
 
 
 async def test_create_resource_request_allocates_and_is_idempotent(
-    mcp_env: Any, db_dsn: str
+    mcp_env: Any, db_dsn: str, approved_request_factory: Any
 ) -> None:
+    request_id = await approved_request_factory(
+        mcp_env,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="resource",
+        payload={
+            "resource_type": "vm",
+            "cpu": 4,
+            "memory_gb": 8,
+            "disk_gb": 100,
+            "count": 1,
+            "env": "staging",
+        },
+    )
     arguments = {
         "actor": ALICE,
+        "request_id": request_id,
         "project_id": PROJ_A,
         "resource_type": "vm",
         "cpu": 4,
@@ -202,6 +218,7 @@ async def test_create_resource_request_allocates_and_is_idempotent(
         first = await caller.call("create_resource_request", **arguments)
         replay = await caller.call("create_resource_request", **arguments)
     assert first["ok"] is True, first
+    assert first["data"]["request_id"] == request_id
     assert len(first["data"]["resource_ids"]) == 1
     assert first["data"]["codes"][0].startswith("vm-stg")
     assert first["meta"]["replayed"] is False
@@ -220,13 +237,62 @@ async def test_create_resource_request_allocates_and_is_idempotent(
         db_dsn, "SELECT count(*) FROM audit_logs WHERE action = 'mcp.create_resource_request'"
     )
     assert audits == 1
+    assert (
+        await _fetchval(db_dsn, "SELECT status FROM op_requests WHERE id = $1", request_id)
+        == "succeeded"
+    )
 
 
-async def test_create_resource_request_guards(mcp_env: Any) -> None:
+async def test_create_resource_request_guards(
+    mcp_env: Any, approved_request_factory: Any
+) -> None:
+    quota_request = await approved_request_factory(
+        mcp_env,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="resource",
+        payload={
+            "resource_type": "vm",
+            "cpu": 4,
+            "memory_gb": 8,
+            "disk_gb": 100,
+            "count": 5,
+            "env": "staging",
+        },
+    )
+    unavailable_request = await approved_request_factory(
+        mcp_env,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="resource",
+        payload={
+            "resource_type": "k8s_ns",
+            "cpu": 8,
+            "memory_gb": 16,
+            "disk_gb": 100,
+            "count": 1,
+            "env": "staging",
+        },
+    )
+    prod_request = await approved_request_factory(
+        mcp_env,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="resource",
+        payload={
+            "resource_type": "vm",
+            "cpu": 4,
+            "memory_gb": 8,
+            "disk_gb": 100,
+            "count": 1,
+            "env": "prod",
+        },
+    )
     async with Caller() as caller:
         quota = await caller.call(
             "create_resource_request",
             actor=ALICE,
+            request_id=quota_request,
             project_id=PROJ_A,
             resource_type="vm",
             cpu=4,
@@ -238,6 +304,7 @@ async def test_create_resource_request_guards(mcp_env: Any) -> None:
         unavailable = await caller.call(
             "create_resource_request",
             actor=ALICE,
+            request_id=unavailable_request,
             project_id=PROJ_A,
             resource_type="k8s_ns",
             cpu=8,
@@ -249,6 +316,7 @@ async def test_create_resource_request_guards(mcp_env: Any) -> None:
         env_mismatch = await caller.call(
             "create_resource_request",
             actor=ALICE,
+            request_id=prod_request,
             project_id=PROJ_A,
             resource_type="vm",
             cpu=4,
@@ -260,6 +328,7 @@ async def test_create_resource_request_guards(mcp_env: Any) -> None:
         viewer = await caller.call(
             "create_resource_request",
             actor=DAVE,
+            request_id=quota_request,
             project_id=PROJ_A,
             resource_type="vm",
             cpu=4,
@@ -278,11 +347,33 @@ async def test_create_resource_request_guards(mcp_env: Any) -> None:
     assert viewer["error"]["code"] == "PERMISSION_DENIED"
 
 
-async def test_grant_permission_and_duplicate_skip(mcp_env: Any) -> None:
+async def test_grant_permission_and_duplicate_skip(
+    mcp_env: Any, approved_request_factory: Any
+) -> None:
+    permission_payload = {
+        "target_user": "carol",
+        "codes": ["deploy.request"],
+        "expires_at": None,
+    }
+    first_request = await approved_request_factory(
+        mcp_env,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="permission",
+        payload=permission_payload,
+    )
+    second_request = await approved_request_factory(
+        mcp_env,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="permission",
+        payload=permission_payload,
+    )
     async with Caller() as caller:
         first = await caller.call(
             "grant_permission",
             actor=ALICE,
+            request_id=first_request,
             project_id=PROJ_A,
             user_id=CAROL,
             codes=["deploy.request"],
@@ -298,12 +389,14 @@ async def test_grant_permission_and_duplicate_skip(mcp_env: Any) -> None:
         duplicate = await caller.call(
             "grant_permission",
             actor=ALICE,
+            request_id=second_request,
             project_id=PROJ_A,
             user_id=CAROL,
             codes=["deploy.request"],
             idempotency_key="grant-key-0002",
         )
     assert first["ok"] is True, first
+    assert first["data"]["request_id"] == first_request
     assert first["data"]["granted"][0]["code"] == "deploy.request"
     assert checked["data"]["all_granted"] is False
     granted_codes = {item["code"]: item["granted"] for item in checked["data"]["grants"]}
@@ -314,7 +407,7 @@ async def test_grant_permission_and_duplicate_skip(mcp_env: Any) -> None:
 
 
 async def test_grant_permission_escalation_and_role_guards(
-    mcp_env: Any, db_dsn: str
+    mcp_env: Any, db_dsn: str, approved_request_factory: Any
 ) -> None:
     # 给 maintainer 显式授予 perm.grant，绕过能力校验后仍应被越级检查拦住
     await _execute(
@@ -324,10 +417,25 @@ async def test_grant_permission_escalation_and_role_guards(
         PROJ_B,
         BOB,
     )
+    escalation_request = await approved_request_factory(
+        mcp_env,
+        actor_id=BOB,
+        project_id=PROJ_B,
+        request_type="permission",
+        payload={"target_user": "erin", "codes": ["perm.grant"], "expires_at": None},
+    )
+    outsider_request = await approved_request_factory(
+        mcp_env,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="permission",
+        payload={"target_user": "grace", "codes": ["resource.access"], "expires_at": None},
+    )
     async with Caller() as caller:
         escalated = await caller.call(
             "grant_permission",
             actor=BOB,
+            request_id=escalation_request,
             project_id=PROJ_B,
             user_id=ERIN,
             codes=["perm.grant"],
@@ -336,6 +444,7 @@ async def test_grant_permission_escalation_and_role_guards(
         developer = await caller.call(
             "grant_permission",
             actor=CAROL,
+            request_id=escalation_request,
             project_id=PROJ_A,
             user_id=BOB,
             codes=["resource.access"],
@@ -344,6 +453,7 @@ async def test_grant_permission_escalation_and_role_guards(
         outsider = await caller.call(
             "grant_permission",
             actor=ALICE,
+            request_id=outsider_request,
             project_id=PROJ_A,
             user_id=GRACE,
             codes=["resource.access"],
@@ -464,6 +574,11 @@ async def test_trigger_deploy_requires_approved_change(mcp_env: Any, db_dsn: str
     assert rejected["error"]["details"]["status"] == "pending_approval"
 
     await _execute(db_dsn, "UPDATE op_requests SET status = 'approved' WHERE id = $1", change_id)
+    await _execute(
+        db_dsn,
+        "UPDATE approvals SET status = 'approved', decided_at = now() WHERE request_id = $1",
+        change_id,
+    )
 
     async with Caller() as caller:
         deployed = await caller.call(
@@ -514,11 +629,28 @@ async def test_trigger_deploy_requires_trigger_capability(mcp_env: Any) -> None:
     assert denied["error"]["code"] == "PERMISSION_DENIED"
 
 
-async def test_query_operation_history_scope(mcp_env: Any) -> None:
+async def test_query_operation_history_scope(
+    mcp_env: Any, approved_request_factory: Any
+) -> None:
+    request_id = await approved_request_factory(
+        mcp_env,
+        actor_id=ALICE,
+        project_id=PROJ_A,
+        request_type="resource",
+        payload={
+            "resource_type": "vm",
+            "cpu": 4,
+            "memory_gb": 8,
+            "disk_gb": 100,
+            "count": 1,
+            "env": "staging",
+        },
+    )
     async with Caller() as caller:
         await caller.call(
             "create_resource_request",
             actor=ALICE,
+            request_id=request_id,
             project_id=PROJ_A,
             resource_type="vm",
             cpu=4,

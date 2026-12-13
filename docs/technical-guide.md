@@ -171,7 +171,7 @@ Worker: run_workflow
 
 - 校验顺序：项目环境一致（`PROJECT_ENV_MISMATCH`）→ 版本在已构建清单（`VERSION_NOT_BUILDABLE`）→ prod 必须给回滚版本（`ROLLBACK_REQUIRED`）→ 变更窗口（工作日 10:00–18:00，业务时区）→ 冻结期（每月最后一个工作日）。
 - 审批人：风险 3 要求 owner，其余 maintainer 及以上。
-- 执行走 `trigger_deploy(change_id=<op_request.id>)`；该工具自身会再次校验 `change.status == approved`，形成第二道闸门。
+- 执行走 `trigger_deploy(change_id=<op_request.id>)`；该工具自身会再次校验申请单 `approved`、审批单全部 `approved` 且申请人为 actor，形成第二道闸门。
 - 回读 `query_deployment` 的 `current_version` 是否等于目标版本。
 
 ---
