@@ -13,6 +13,8 @@ from functools import lru_cache
 from pydantic import Field, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.mcp.auth import DEFAULT_TOKEN_TTL_SECONDS, DEV_USER_TOKEN_SECRET
+
 logger = logging.getLogger(__name__)
 
 
@@ -96,8 +98,14 @@ class Settings(BaseSettings):
 
     # ------------------------------ MCP ------------------------------
     mcp_server_url: str = "http://127.0.0.1:8001/mcp"
+    # 服务身份：只证明调用方是 OpsPilot 主应用/Worker
     mcp_service_token: str = "dev-mcp-token"
     mcp_timeout_seconds: float = Field(default=10.0, gt=0)
+    # 用户身份：主应用签发短时 HMAC 令牌，MCP Server 独立验签
+    mcp_user_token_secret: str = DEV_USER_TOKEN_SECRET
+    mcp_user_token_ttl_seconds: int = Field(
+        default=DEFAULT_TOKEN_TTL_SECONDS, ge=30, le=3600
+    )
 
     # ------------------------------ Langfuse ------------------------------
     langfuse_public_key: str = ""
@@ -135,6 +143,13 @@ class Settings(BaseSettings):
             return self
         if not self.admin_token or self.admin_token == "dev-admin-token":
             raise ValueError("docker 环境必须显式设置非默认的 ADMIN_TOKEN")
+        if (
+            not self.mcp_user_token_secret
+            or self.mcp_user_token_secret == DEV_USER_TOKEN_SECRET
+        ):
+            raise ValueError(
+                "docker 环境必须显式设置非默认的 MCP_USER_TOKEN_SECRET"
+            )
         if "allow_header_auth" not in self.model_fields_set:
             raise ValueError(
                 "docker 环境必须显式声明 ALLOW_HEADER_AUTH=true/false，禁止依赖默认值"

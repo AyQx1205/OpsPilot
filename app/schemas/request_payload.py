@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 RequestTypeName = Literal["resource", "permission", "deploy"]
 
@@ -27,11 +27,27 @@ class ResourcePayload(BaseModel):
 
 
 class PermissionPayload(BaseModel):
+    """权限申请 payload。
+
+    `codes` 表示无序的权限码集合：授权、校验、去重都不依赖顺序，
+    因此在这里统一做 strip、去重、排序，保证相同权限集合得到相同指纹。
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     target_user: str = Field(min_length=1, max_length=64)
     codes: list[str] = Field(min_length=1)
     expires_at: datetime | None = None
+
+    @field_validator("codes")
+    @classmethod
+    def _normalize_codes(cls, value: list[str]) -> list[str]:
+        if any(not isinstance(code, str) for code in value):
+            raise ValueError("codes 必须是字符串")
+        normalized = {code.strip() for code in value if code.strip()}
+        if not normalized:
+            raise ValueError("codes 不能为空")
+        return sorted(normalized)
 
 
 class DeployPayload(BaseModel):

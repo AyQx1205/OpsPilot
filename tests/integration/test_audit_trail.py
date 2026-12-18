@@ -16,6 +16,7 @@ from app.db.models.audit import AuditLog
 from app.db.models.enums import TaskStatus
 from app.db.models.workflow import Approval, Task
 from app.db.session import Database
+from app.mcp.auth import DEV_USER_TOKEN_SECRET, mint_user_token
 from app.mcp.server import database as mcp_database
 from app.mcp.server.app import mcp
 from app.services import workflow_service as wf
@@ -44,6 +45,11 @@ class Caller:
         await self._stack.aclose()
 
     async def call(self, name: str, **arguments: Any) -> dict[str, Any]:
+        actor = arguments.get("actor")
+        if isinstance(actor, int) and "actor_token" not in arguments:
+            arguments["actor_token"] = mint_user_token(
+                actor, tool=name, secret=DEV_USER_TOKEN_SECRET
+            )
         assert self._session is not None
         payload = (await self._session.call_tool(name, arguments)).structuredContent
         assert isinstance(payload, dict), f"{name} 返回结构异常"

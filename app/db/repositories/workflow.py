@@ -100,6 +100,18 @@ class OpRequestRepository(BaseRepository):
             .limit(1)
         )
 
+    async def lock_business_key(
+        self, *, task_id: uuid.UUID, request_type: RequestType, payload_hash: str
+    ) -> None:
+        """同一业务键的并发建单串行化；唯一索引仍是最终防线。
+
+        锁只覆盖当前事务，不同 payload 不互相阻塞。
+        """
+        key = f"op_request:{task_id}:{request_type.value}:{payload_hash}"
+        await self.session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtext(key)))
+        )
+
     async def find_active_duplicate(
         self,
         *,

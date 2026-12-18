@@ -262,6 +262,11 @@ async def create_requests(
         payload = validate_payload(draft["type"], draft["payload"])
         fingerprint = payload_hash(payload)
         request_type = RequestType(draft["type"])
+        # 同一业务键先串行化，避免并发 "先查后插" 同时穿透；
+        # 数据库唯一索引 uq_op_request_task_type_payload 仍作为最终防线。
+        await request_repo.lock_business_key(
+            task_id=task_id, request_type=request_type, payload_hash=fingerprint
+        )
         request = await request_repo.find_same(
             task_id=task_id, request_type=request_type, payload_hash=fingerprint
         )

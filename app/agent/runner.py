@@ -178,7 +178,10 @@ async def run_task(
 
     owned_client = tool_client is None
     rag = retriever or await get_shared_retriever(resolved)
-    client = tool_client or MCPToolClient.from_settings(resolved)
+    task_user_id = initial.get("user_id")
+    client = tool_client or MCPToolClient.from_settings(
+        resolved, user_id=task_user_id if isinstance(task_user_id, int) else None
+    )
     graph_database = Database(resolved)
     lock_redis = RedisClient(resolved)
     try:

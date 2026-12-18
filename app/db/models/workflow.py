@@ -100,6 +100,15 @@ class OpRequest(BigIntPrimaryKeyMixin, TimestampMixin, Base):
             "ix_requests_duplicate_check", "project_id", "type", "payload_hash", "created_at"
         ),
         Index("ix_requests_applicant", "applicant_id", "created_at"),
+        # 业务唯一键：同一任务、同一类型、同一规范化 payload 只允许一条申请；
+        # 与状态无关，重新发起相同操作必须创建新任务。
+        Index(
+            "uq_op_request_task_type_payload",
+            "task_id",
+            "type",
+            "payload_hash",
+            unique=True,
+        ),
     )
 
     request_no: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)

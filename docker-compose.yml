@@ -9,8 +9,9 @@ name: opspilot
 
 x-app-env: &app-env
   APP_ENV: docker
-  # 安全：容器环境必须显式提供管理员令牌，禁止使用默认值
-  ADMIN_TOKEN: ${ADMIN_TOKEN:?必须显式设置 ADMIN_TOKEN}
+  # 安全密钥：仅应用服务需要；留空时应用启动校验会失败（fail-closed）。
+  # 基础设施服务（postgres/redis）不使用该 anchor，可单独启动而不提供这些密钥。
+  ADMIN_TOKEN: ${ADMIN_TOKEN:-}
   # 可信头身份默认关闭；演示环境需在 .env 显式设置 ALLOW_HEADER_AUTH=true
   ALLOW_HEADER_AUTH: ${ALLOW_HEADER_AUTH:-false}
   LOG_JSON: "true"
@@ -18,6 +19,9 @@ x-app-env: &app-env
   REDIS_URL: redis://redis:6379/0
   MCP_SERVER_URL: http://mcp-server:8001/mcp
   MCP_SERVICE_TOKEN: ${MCP_SERVICE_TOKEN:-dev-mcp-token}
+  # 用户身份令牌签名密钥：完整应用必须显式设置非默认值
+  MCP_USER_TOKEN_SECRET: ${MCP_USER_TOKEN_SECRET:-}
+  MCP_USER_TOKEN_TTL_SECONDS: ${MCP_USER_TOKEN_TTL_SECONDS:-300}
   TASK_TRIGGER: celery
   LLM_MODE: ${LLM_MODE:-rule}
   EMBEDDING_MODE: ${EMBEDDING_MODE:-hash}

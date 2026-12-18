@@ -26,6 +26,7 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.db.models.audit import AuditLog
 from app.db.models.enums import (
@@ -39,6 +40,7 @@ from app.db.models.projects import ProjectMember
 from app.db.models.users import User
 from app.db.models.workflow import Approval, OpRequest, Task
 from app.db.repositories.projects import MemberRepository
+from app.mcp.auth import UserTokenError, verify_user_token
 from app.mcp.schemas import ERROR_CODES, ToolErrorInfo, ToolMeta, ToolResponse
 from app.mcp.server.database import session_scope
 from app.services.permission_service import has_permission
@@ -111,6 +113,17 @@ HandlerFn = Callable[[Any, ToolContext], Awaitable[dict[str, Any]]]
 
 
 # ------------------------------ 身份与权限 ------------------------------
+
+
+def sanitize_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    """剔除用户令牌，保证审计/重放指纹/日志不落凭证原文。"""
+    return {key: value for key, value in arguments.items() if key != "actor_token"}
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
 
 
 async def load_actor(session: AsyncSession, actor_id: int) -> User:
@@ -396,7 +409,7 @@ async def record_audit(
             detail={
                 "idempotency_key": idempotency_key,
                 "project_id": arguments.get("project_id"),
-                "arguments": arguments,
+                "arguments": sanitize_arguments(arguments),
                 "result": data,
             },
         )
@@ -407,7 +420,7 @@ async def record_audit(
 async def record_rejection(
     *,
     tool: str,
-    actor_id: int,
+    actor_id: int | None,
     idempotency_key: str | None,
     arguments: dict[str, Any],
     failure: ToolFailure,
@@ -426,7 +439,7 @@ async def record_rejection(
                     detail={
                         "idempotency_key": idempotency_key,
                         "project_id": arguments.get("project_id"),
-                        "arguments": arguments,
+                        "arguments": sanitize_arguments(arguments),
                         "error": {"code": failure.code, "message": failure.message},
                     },
                 )
@@ -496,12 +509,71 @@ async def execute(
     write: bool,
     actor: int,
 ) -> dict[str, Any]:
-    """统一执行一个工具调用，返回 JSON 信封。"""
+    """统一执行一个工具调用：先验用户令牌，再入参校验、幂等、审计与异常包装。
+
+    `actor` 只是调用方声明值，仅用于与令牌 `sub` 做一致性比对；
+    真正的身份以验签后的 `claims.user_id` 为准。`actor_token` 永不进入
+    重放指纹、审计明细或日志。
+    """
     started = time.perf_counter()
+    settings = get_settings()
+    raw_arguments = arguments if isinstance(arguments, dict) else {}
+    sanitized_raw = sanitize_arguments(raw_arguments)
+
+    raw_token = raw_arguments.get("actor_token")
+    if not isinstance(raw_token, str) or not raw_token:
+        failure = ToolFailure("UNAUTHORIZED", "缺少用户身份令牌，拒绝调用")
+        await record_rejection(
+            tool=tool,
+            actor_id=_positive_int(raw_arguments.get("actor")),
+            idempotency_key=None,
+            arguments=sanitized_raw,
+            failure=failure,
+        )
+        return _envelope_error(tool, failure, started)
+
     try:
-        params = model.model_validate(arguments)
+        claims = verify_user_token(
+            raw_token, tool=tool, secret=settings.mcp_user_token_secret
+        )
+    except UserTokenError as exc:
+        failure = ToolFailure(exc.code, exc.message)
+        await record_rejection(
+            tool=tool,
+            actor_id=None,
+            idempotency_key=None,
+            arguments=sanitized_raw,
+            failure=failure,
+        )
+        return _envelope_error(tool, failure, started)
+
+    try:
+        params = model.model_validate(raw_arguments)
     except ValidationError as exc:
-        return _envelope_error(tool, _validation_failure(exc), started)
+        failure = _validation_failure(exc)
+        await record_rejection(
+            tool=tool,
+            actor_id=claims.user_id,
+            idempotency_key=None,
+            arguments=sanitized_raw,
+            failure=failure,
+        )
+        return _envelope_error(tool, failure, started)
+
+    if getattr(params, "actor", None) != claims.user_id:
+        failure = ToolFailure(
+            "UNAUTHORIZED",
+            "actor 与用户身份令牌不一致，拒绝冒充",
+            details={"token_sub": claims.user_id},
+        )
+        await record_rejection(
+            tool=tool,
+            actor_id=claims.user_id,
+            idempotency_key=None,
+            arguments=sanitized_raw,
+            failure=failure,
+        )
+        return _envelope_error(tool, failure, started)
 
     idempotency_key = getattr(params, "idempotency_key", None)
     if write and not isinstance(idempotency_key, str):
@@ -509,9 +581,10 @@ async def execute(
             tool, ToolFailure("INVALID_ARGUMENT", "写工具必须提供 idempotency_key"), started
         )
 
+    effective_arguments = sanitize_arguments(params.model_dump(mode="json"))
     try:
         async with session_scope() as session:
-            user = await load_actor(session, actor)
+            user = await load_actor(session, claims.user_id)
             context = ToolContext(
                 tool=tool,
                 actor_id=user.id,
@@ -526,7 +599,7 @@ async def execute(
                     tool=tool,
                     idempotency_key=idempotency_key,
                     actor_id=context.actor_id,
-                    arguments=params.model_dump(mode="json"),
+                    arguments=effective_arguments,
                 )
                 if replay is not None:
                     logger.info(
@@ -550,7 +623,7 @@ async def execute(
                     tool=tool,
                     actor_id=context.actor_id,
                     idempotency_key=idempotency_key,
-                    arguments=params.model_dump(mode="json"),
+                    arguments=effective_arguments,
                     data=data,
                 )
             return _envelope_ok(
@@ -559,9 +632,9 @@ async def execute(
     except ToolFailure as exc:
         await record_rejection(
             tool=tool,
-            actor_id=actor,
+            actor_id=claims.user_id,
             idempotency_key=idempotency_key if isinstance(idempotency_key, str) else None,
-            arguments=arguments,
+            arguments=sanitized_raw,
             failure=exc,
         )
         return _envelope_error(tool, exc, started)
@@ -569,9 +642,9 @@ async def execute(
         failure = ToolFailure(exc.code, exc.message, details=exc.details)
         await record_rejection(
             tool=tool,
-            actor_id=actor,
+            actor_id=claims.user_id,
             idempotency_key=idempotency_key if isinstance(idempotency_key, str) else None,
-            arguments=arguments,
+            arguments=sanitized_raw,
             failure=failure,
         )
         return _envelope_error(tool, failure, started)

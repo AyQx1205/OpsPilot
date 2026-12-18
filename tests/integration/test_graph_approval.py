@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -279,6 +280,48 @@ async def test_rejected_approval_stops_execution(
             ERIN,
         )
         == 0
+    )
+
+
+async def test_permission_request_executes_after_approval(
+    env: Any, settings: Any, db_dsn: str, mcp_caller: Any
+) -> None:
+    """权限申请正常流程：规范化 payload → 审批 → grant_permission → 回读。"""
+    task_id = await create_task(
+        settings, user_id=ALICE, project_id=PROJ_B, text=PERMISSION_TEXT
+    )
+    async with mcp_caller() as caller:
+        first = await run_task(task_id, settings=settings, tool_client=caller)
+        interrupt = pending_interrupt(first)
+        assert interrupt is not None and interrupt["type"] == "approval"
+
+        second = await run_task(
+            task_id,
+            {"decision": "approved", "approver_id": BOB, "comment": "同意"},
+            settings=settings,
+            tool_client=caller,
+        )
+
+    assert second["status"] == "succeeded"
+    assert second["verified"] is True
+    assert second["step_results"][0]["tool"] == "grant_permission"
+    payload_codes = json.loads(
+        await fetchval(
+            db_dsn,
+            "select payload->>'codes' from op_requests where task_id = $1",
+            uuid.UUID(task_id),
+        )
+    )
+    assert payload_codes == ["deploy.trigger"]
+    assert (
+        await fetchval(
+            db_dsn,
+            "select count(*) from permissions where project_id = $1 and user_id = $2 "
+            "and permission_code = 'deploy.trigger' and status = 'active'",
+            PROJ_B,
+            ERIN,
+        )
+        == 1
     )
 
 

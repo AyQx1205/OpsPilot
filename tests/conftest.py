@@ -29,6 +29,7 @@ from app.db.models.enums import (
 )
 from app.db.models.workflow import Approval, OpRequest, Task
 from app.main import create_app
+from app.mcp.auth import DEV_USER_TOKEN_SECRET, mint_user_token
 from app.mcp.client.manager import MCPError
 from app.mcp.server.app import mcp
 
@@ -194,6 +195,14 @@ class McpCaller:
         """与真实客户端接口对齐（会话由 __aexit__ 关闭）。"""
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        actor = arguments.get("actor")
+        if isinstance(actor, int) and "actor_token" not in arguments:
+            arguments = {
+                **arguments,
+                "actor_token": mint_user_token(
+                    actor, tool=name, secret=DEV_USER_TOKEN_SECRET
+                ),
+            }
         assert self._session is not None
         payload = (await self._session.call_tool(name, arguments)).structuredContent
         assert isinstance(payload, dict), f"{name} 返回结构异常"

@@ -23,6 +23,8 @@ PermissionCodeName = str
 # 错误码 -> 是否可重试（与 docs/mcp-tools.md 第 5 节一致）
 ERROR_CODES: dict[str, bool] = {
     "INVALID_ARGUMENT": False,
+    "UNAUTHORIZED": False,
+    "TOKEN_EXPIRED": False,
     "PERMISSION_DENIED": False,
     "NOT_FOUND": False,
     "QUOTA_EXCEEDED": False,
@@ -87,7 +89,12 @@ class _ToolInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    actor: int = Field(gt=0, description="调用用户 ID；服务端会独立校验其身份与项目归属")
+    actor: int = Field(gt=0, description="声明用户 ID；服务端会与 actor_token 验签结果比对")
+    actor_token: str = Field(
+        min_length=16,
+        max_length=4096,
+        description="主应用签发的短时用户身份令牌；服务端独立验签，不信任 actor 参数",
+    )
 
 
 # ------------------------------ 资源管理 ------------------------------

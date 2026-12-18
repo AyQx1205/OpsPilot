@@ -30,6 +30,7 @@ def test_defaults_applied() -> None:
     assert settings.max_clarify_rounds == 2
     assert settings.langfuse_enabled is False
     assert settings.allow_header_auth is True
+    assert settings.mcp_user_token_ttl_seconds == 300
     # 声明层默认值为空（运行期可能被 .env 覆盖，测试以字段默认值为准）
     assert Settings.model_fields["admin_token"].default == ""
 
@@ -111,16 +112,45 @@ def test_docker_requires_explicit_admin_token() -> None:
 
 def test_docker_requires_explicit_header_auth_flag() -> None:
     with pytest.raises(ValidationError, match="ALLOW_HEADER_AUTH"):
-        build_settings(app_env="docker", admin_token="strong-token")
+        build_settings(
+            app_env="docker",
+            admin_token="strong-token",
+            mcp_user_token_secret="strong-user-token-secret",
+        )
+
+
+def test_docker_requires_explicit_user_token_secret() -> None:
+    with pytest.raises(ValidationError, match="MCP_USER_TOKEN_SECRET"):
+        build_settings(
+            app_env="docker", admin_token="strong-token", allow_header_auth=False
+        )
+    with pytest.raises(ValidationError, match="MCP_USER_TOKEN_SECRET"):
+        build_settings(
+            app_env="docker",
+            admin_token="strong-token",
+            allow_header_auth=False,
+            mcp_user_token_secret="",
+        )
+    with pytest.raises(ValidationError, match="MCP_USER_TOKEN_SECRET"):
+        build_settings(
+            app_env="docker",
+            admin_token="strong-token",
+            allow_header_auth=False,
+            mcp_user_token_secret="dev-mcp-user-secret",
+        )
 
 
 def test_docker_can_explicitly_opt_in_to_header_auth() -> None:
     settings = build_settings(
-        app_env="docker", admin_token="strong-token", allow_header_auth=True
+        app_env="docker",
+        admin_token="strong-token",
+        allow_header_auth=True,
+        mcp_user_token_secret="strong-user-token-secret",
     )
 
     assert settings.allow_header_auth is True
     assert settings.admin_token == "strong-token"
+    assert settings.mcp_user_token_secret == "strong-user-token-secret"
 
 
 def test_header_auth_can_be_disabled() -> None:

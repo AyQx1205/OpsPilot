@@ -1,0 +1,81 @@
+# OpsPilot 身份认证边界与生产前置要求
+
+> 本文区分「当前开发态能力」与「生产部署前置要求」。当前实现不包含 JWT/OIDC、非对称签名和 `jti` 一次性拒绝名单。
+
+## 1. 当前开发态能力
+
+| 能力 | 当前实现 | 性质 |
+|---|---|---|
+| 对外 API 用户身份 | 请求头 `X-User-Id` | **开发态简化**，不是真实认证 |
+| 管理员接口 | 请求头 `X-Admin-Token` + 环境变量 `ADMIN_TOKEN` | 开发态共享令牌 |
+| MCP 服务身份 | `Authorization: Bearer <MCP_SERVICE_TOKEN>` | 只证明调用方是 OpsPilot 主应用/Worker |
+| MCP 用户身份 | 工具入参 `actor_token`（HMAC-SHA256 短时令牌） | 开发态内部身份传递 |
+| 用户令牌签发方 | 主应用/Worker，使用 `MCP_USER_TOKEN_SECRET` | 对称共享密钥 |
+| 用户令牌验签方 | MCP Server，使用同一 `MCP_USER_TOKEN_SECRET` | 只验签，不查询外部 IdP |
+| 令牌有效期 | 默认 300 秒，最大 3600 秒 | 短时凭证 |
+| 重放控制 | 不做 `jti` 一次性拒绝 | TTL 内允许重放 |
+
+### 1.1 用户令牌传递链路
+
+```
+X-User-Id（开发态）
+  → FastAPI 解析 Principal
+  → Task.user_id 落库
+  → run_task 读取 Task.user_id
+  → MCPToolClient 签发 actor_token（sub=user_id，tool=当前工具）
+  → HTTP: Authorization: Bearer <MCP_SERVICE_TOKEN> + JSON-RPC body 中的 actor_token
+  → MCP Server: 服务令牌校验 → 用户令牌验签 → actor == sub
+  → 以 sub 查库，执行项目/能力/申请单归属校验
+```
+
+令牌 claims：`sub`、`tool`、`iat`、`exp`、`jti`、`iss=opspilot-api`、`aud=opspilot-mcp`。
+令牌绑定工具名，读工具的令牌不能用于写工具。
+
+## 2. 当前 HMAC 共享密钥的信任边界
+
+- `MCP_USER_TOKEN_SECRET` 同时存在于主应用/Worker 与 MCP Server 的运行环境中。
+- **能读取该密钥的一方可以为任意用户签发令牌**；因此密钥必须放在受控的密钥管理/环境变量系统中，不能进入代码仓库、日志、镜像层或客户端。
+- 仅持有 `MCP_SERVICE_TOKEN` 的调用方无法伪造用户令牌；服务令牌与用户令牌是两层独立凭证。
+- MCP Server 只验证令牌，不自行签发；它无法区分“主应用正常签发”和“主应用被攻陷后伪造”。
+- 当前为对称 HMAC，验签方也具备签发能力；生产应改为非对称签名（见第 4 节）。
+
+## 3. 凭证不得写入日志与 Trace
+
+- `guard.sanitize_arguments` 在幂等重放指纹、成功审计、拒绝审计中剔除 `actor_token`。
+- `executions.request_payload` 不包含令牌；令牌由 `MCPToolClient` 在调用时注入。
+- Langfuse metadata 只包含 `task_id/user_id/project_id`，不包含令牌。
+- 应用日志只记录工具名、错误码与耗时，不记录工具入参。
+- 生产环境不得开启会打印完整工具入参的 MCP SDK DEBUG 日志。
+
+## 4. 生产部署前置要求
+
+| # | 前置要求 | 原因 |
+|---|---|---|
+| 1 | 将 API 的 `X-User-Id` 替换为 JWT/OIDC 等真实认证 | 当前请求头可被任意伪造，不能作为生产身份来源 |
+| 2 | 将对称 HMAC 替换为非对称签名（如 EdDSA/RS256） | 让 MCP Server 只持有公钥，失去伪造用户令牌的能力 |
+| 3 | MCP 通信启用 TLS（建议 mTLS） | 令牌与服务令牌目前在 JSON-RPC body / Header 中传输，明文网络可被截获 |
+| 4 | `MCP_SERVICE_TOKEN`、`MCP_USER_TOKEN_SECRET` 使用强随机值并放入密钥管理系统 | 禁止使用 `dev-mcp-token`、`dev-mcp-user-secret` 等开发默认值 |
+| 5 | 关闭 `ALLOW_HEADER_AUTH` | 生产不能接受可信头身份 |
+| 6 | 关闭工具入参 DEBUG 日志与请求体采集 | 防止 `actor_token` 进入日志/APM/Trace |
+| 7 | 为令牌设置短 TTL，并保证 API 与 MCP 时钟同步 | 当前不做 `jti` 一次性拒绝，TTL 是主要时间边界 |
+| 8 | 依赖写操作幂等键、已审批申请单消费和数据库唯一约束 | TTL 内令牌可重放；写操作不能只依赖令牌 |
+
+## 5. 当前 TTL 内重放风险与缓解
+
+- 令牌在有效期内可被重复使用；`jti` 仅用于追踪，不进入拒绝名单。
+- 读操作重放最多重复读取同一用户有权访问的数据。
+- 写操作重放由以下机制约束：
+  - 同一个 `idempotency_key` 返回首次结果（`meta.replayed=true`）；
+  - 已审批申请单执行后置为 `succeeded`，换幂等键再次执行会被拒绝；
+  - `(task_id, type, payload_hash)` 数据库唯一索引防止重复申请；
+  - 审计记录保证可追溯。
+- 生产若需要严格一次性令牌，应引入 `jti` 拒绝名单（Redis/数据库）并接受重试语义变化；本轮明确不做。
+
+## 6. 相关代码
+
+- 令牌签发/验签：[app/mcp/auth.py](../app/mcp/auth.py)
+- 服务端身份校验：[app/mcp/server/guard.py](../app/mcp/server/guard.py)
+- 客户端身份注入：[app/mcp/client/manager.py](../app/mcp/client/manager.py)
+- 任务身份来源：[app/agent/runner.py](../app/agent/runner.py)
+- 配置硬化：[app/core/config.py](../app/core/config.py)
+- 工具契约：[docs/mcp-tools.md](mcp-tools.md)

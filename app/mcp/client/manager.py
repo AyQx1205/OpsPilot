@@ -12,6 +12,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
 from app.core.config import Settings, get_settings
+from app.mcp.auth import mint_user_token
 
 logger = logging.getLogger(__name__)
 
@@ -59,22 +60,33 @@ class MCPToolClient:
         token: str,
         timeout: float = 10.0,
         attempts: int = 3,
+        user_id: int | None = None,
+        user_token_secret: str = "",
+        user_token_ttl_seconds: int = 300,
     ) -> None:
         self.url = url
         self.token = token
         self.timeout = timeout
         self.attempts = max(attempts, 1)
+        self.user_id = user_id
+        self.user_token_secret = user_token_secret
+        self.user_token_ttl_seconds = user_token_ttl_seconds
         self._stack: AsyncExitStack | None = None
         self._session: ClientSession | None = None
         self._lock = asyncio.Lock()
 
     @classmethod
-    def from_settings(cls, settings: Settings | None = None) -> MCPToolClient:
+    def from_settings(
+        cls, settings: Settings | None = None, *, user_id: int | None = None
+    ) -> MCPToolClient:
         resolved = settings or get_settings()
         return cls(
             url=resolved.mcp_server_url,
             token=resolved.mcp_service_token,
             timeout=resolved.mcp_timeout_seconds,
+            user_id=user_id,
+            user_token_secret=resolved.mcp_user_token_secret,
+            user_token_ttl_seconds=resolved.mcp_user_token_ttl_seconds,
         )
 
     async def __aenter__(self) -> MCPToolClient:
@@ -125,7 +137,27 @@ class MCPToolClient:
         return [tool.name for tool in result.tools]
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """调用工具并返回 `data`；业务失败抛 MCPError（不重试），连接问题重试。"""
+        """调用工具并返回 `data`；业务失败抛 MCPError（不重试），连接问题重试。
+
+        用户身份来自构造时绑定的 `user_id`（由任务记录提供），不从未经信任的
+        调用参数推导；每次调用签发一枚绑定工具名的短时令牌。
+        """
+        if self.user_id is None:
+            raise MCPError("MCPToolClient 缺少用户身份上下文", code="UNAUTHORIZED")
+        claimed = arguments.get("actor")
+        if claimed is not None and claimed != self.user_id:
+            raise MCPError("工具入参 actor 与调用身份不一致", code="UNAUTHORIZED")
+        try:
+            actor_token = mint_user_token(
+                self.user_id,
+                tool=name,
+                secret=self.user_token_secret,
+                ttl_seconds=self.user_token_ttl_seconds,
+            )
+        except ValueError as exc:
+            raise MCPError(str(exc), code="UNAUTHORIZED") from exc
+        arguments = {**arguments, "actor": self.user_id, "actor_token": actor_token}
+
         last: Exception | None = None
         for attempt in range(1, self.attempts + 1):
             try:

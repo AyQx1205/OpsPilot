@@ -761,3 +761,182 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 4. 复跑：`docker desktop start` → `docker compose up -d postgres redis` → `pytest -q tests/integration/test_mcp_security_boundary.py`。
 5. 确认 `docs/mcp-tools.md` 的契约变更是否可接受（写工具新增 `request_id`）。
 
+---
+
+## 17. 第二轮优化：MCP 用户身份可信化与业务幂等增强（2026-12-13）
+
+### 17.1 目标与已确认决策
+
+- 用户身份：主应用签发短时 HMAC-SHA256 用户令牌，MCP Server 独立验签；不引入 OIDC/JWT 第三方库。
+- 业务唯一键：`(task_id, type, payload_hash)`，与状态无关；重复请求返回已有记录。
+- 历史重复数据：迁移中止并输出诊断，不删除/合并/修改业务数据。
+- 全部 10 个 MCP 工具新增必填 `actor_token`；服务端权限校验不依赖 Prompt 或客户端。
+
+### 17.2 身份认证实现
+
+**签发**：`app/mcp/auth.py::mint_user_token`，payload 含 `sub/tool/iat/exp/jti/iss/aud`，HMAC-SHA256 签名，格式 `v1.<payload>.<signature>`；默认 TTL 300s，最大 3600s。
+
+**验签**：`verify_user_token` 使用 `hmac.compare_digest` 恒定时间比较，校验签名、`iss=opspilot-api`、`aud=opspilot-mcp`、工具名、`iat/exp`、`sub` 与有效期上限；失败分别返回 `UNAUTHORIZED` / `TOKEN_EXPIRED`，错误信息不含令牌原文。
+
+**传递**：`MCPToolClient` 在 `run_task` 中以 `task.user_id` 构造；每次 `call_tool` 注入 `actor` 与 `actor_token`，不从未经信任的工具参数推导身份。服务身份仍由 `Authorization: Bearer <MCP_SERVICE_TOKEN>` 证明。
+
+**服务端**：`guard.execute` 先验令牌，再校验 `actor == sub`，随后以 `sub` 查库并做项目/能力/申请单归属校验；读工具的可见范围同样按验签身份收敛（`query_operation_history` 按 task 查询时仅任务 owner 可读）。
+
+**脱敏**：`sanitize_arguments` 在重放指纹、审计 `detail.arguments`、拒绝审计与日志中剔除 `actor_token`；执行台账不存令牌；Langfuse metadata 不新增令牌字段。
+
+**jti 决策**：`jti` 用于追踪与未来拒绝名单，不做一次性防重放。原因：MCP 客户端有连接重试、Agent 有幂等重试，一次性 nonce 会误伤正常重试；写操作重复执行已由幂等键、申请单消费与审批绑定约束。
+
+**配置**：新增 `MCP_USER_TOKEN_SECRET`、`MCP_USER_TOKEN_TTL_SECONDS`；docker 环境强制要求非默认密钥。
+
+### 17.3 变更申请业务幂等实现
+
+- 业务唯一键：`(task_id, type, payload_hash)`，与状态无关。
+- payload 先经 `DeployPayload` 归一化，再由 `payload_hash`（`canonical_json`：键排序、紧凑分隔符）计算指纹；参与字段为 `service_name/env/version/rollback_version`，`reason` 不参与。
+- 数据库唯一索引：`uq_op_request_task_type_payload`，模型与迁移同步。
+- 插入流程：先按唯一键快查 → `SAVEPOINT` + `INSERT` → 捕获 `IntegrityError` 后回查已有记录；`request_no` 仍在 advisory lock 下分配，允许跳号。
+- 返回：新建 `status:"registered"`、`deduplicated:false`；重复返回已有 `change_id/request_no/task_id`、真实 `status`、`deduplicated:true`，不创建新申请/审批，不触发任何写操作。
+- 唯一约束冲突且回查不到记录时重新抛出，按 `INTERNAL_ERROR` fail-closed。
+
+### 17.4 数据库迁移
+
+新增 `migrations/versions/b7c3e9d1a240_add_op_request_business_unique.py`：
+
+1. 查询 `op_requests` 按 `(task_id, type, payload_hash)` 分组后的重复组；
+2. 有重复时输出 `task_id/type/payload_hash/record_ids/duplicate_count`，抛出 `RuntimeError` 中止迁移，不修改历史数据；
+3. 无重复时创建唯一索引；降级删除索引。
+
+实际验证（独立临时库）：无重复升级成功 → 降级到 `4f8a2c1d9e70` → 构造两条相同业务键数据 → 升级中止且原数据快照不变 → 删除一条后重新升级成功。
+
+### 17.5 修改文件
+
+| 类型 | 文件 |
+|---|---|
+| 新增 | `app/mcp/auth.py`、`migrations/versions/b7c3e9d1a240_add_op_request_business_unique.py`、`tests/unit/test_mcp_user_token.py`、`tests/integration/test_mcp_identity.py`、`tests/integration/test_mcp_change_idempotency.py`、`tests/integration/test_migration_business_unique.py` |
+| 修改 | `app/core/config.py`、`.env.example`、`docker-compose.yml`、`app/mcp/schemas.py`、`app/mcp/server/guard.py`、`app/mcp/server/tools/{resource,permission,deploy,audit}.py`、`app/mcp/client/manager.py`、`app/agent/runner.py`、`app/db/models/workflow.py`、`tests/conftest.py`、7 个现有 MCP 集成测试、`tests/unit/test_config.py`、`tests/integration/test_mcp_protocol.py`、`README.md`、`docs/mcp-tools.md`、`PLAN.md` |
+
+### 17.6 测试结果（真实执行）
+
+| 范围 | 结果 |
+|---|---|
+| `pytest -q tests/unit` | **155 passed** |
+| `test_mcp_identity.py` | **14 passed** |
+| `test_mcp_change_idempotency.py` | **10 passed** |
+| `test_migration_business_unique.py` | **1 passed** |
+| `test_mcp_tools.py` + `test_mcp_security_boundary.py` | **30 passed** |
+| `test_mcp_idempotency.py` + `test_mcp_deploy_contract.py` + `test_audit_trail.py` + `test_workflow_concurrency.py` + `test_authz_regressions.py` | **20 passed** |
+| `test_graph_approval.py` + `test_approval_api.py` + `test_graph_checkpointer.py` | **15 passed** |
+| `test_mcp_protocol.py` | **1 passed** |
+| `test_state_guard.py` + `test_task_failure.py` + `test_data_integrity.py` + `test_redis_celery.py` | **22 passed** |
+| `test_retrieval.py` + RAG 一致性/同步 + catalog/admin/health | **31 passed** |
+| `ruff check app tests migrations` | All checks passed |
+| `mypy app` | Success: no issues found in 105 source files |
+
+集成测试合计 **144 passed**；与单元测试合计 **299 passed，0 failed**。
+
+新增覆盖：合法/错误签名/过期/未生效/错误 aud/错误 iss/缺字段/actor 冒充/工具绑定/无令牌/A 读取 B 任务审计/A 执行 B 申请/合法执行自己的申请/审计不落令牌；同 task 同 payload 同 key、不同 key、不同 payload、不同 task、字段顺序、并发、唯一冲突、已有状态返回、重复不触发写操作；迁移成功/中止/不改数据/清理后可重跑。
+
+### 17.7 遗留问题与风险
+
+1. **对称 HMAC 的信任边界**：验签方持有签发能力；生产升级方向是 JWT + 非对称密钥（API 持私钥、MCP 持公钥）。
+2. **令牌 TTL 内可重放**：通过短 TTL、工具绑定、写操作幂等与申请单消费降低风险；TLS 终止属于部署层。
+3. **任务级审计收紧为 owner-only**：同项目其他成员不能再通过 `query_operation_history(task_id=...)` 读取该任务审计；项目级审计仍按成员关系开放。
+4. **权限申请的 payload codes 顺序会影响哈希**：本轮只对变更申请做业务唯一约束，权限申请仍由工作流 `find_same` 去重；作为后续可选优化。
+5. **Docker Desktop 需每次 `docker desktop start`**：环境问题，不影响代码与测试结果。
+
+### 17.8 建议的人工验收
+
+1. 读 `app/mcp/auth.py`：令牌结构、验签顺序、错误码与 jti 说明。
+2. 读 `app/mcp/server/guard.py::execute`：验签、`actor == sub`、脱敏与审计顺序。
+3. 读 `app/mcp/client/manager.py::call_tool` 与 `app/agent/runner.py`：用户身份如何从任务记录注入。
+4. 读 `deploy.py::_create_change_request`：业务唯一键、SAVEPOINT、`IntegrityError` 回查与返回契约。
+5. 读迁移 `b7c3e9d1a240`：重复数据诊断与中止逻辑。
+6. 复跑：`pytest -q tests/integration/test_mcp_identity.py`、`test_mcp_change_idempotency.py`、`test_migration_business_unique.py`。
+
+---
+
+## 18. 第三轮优化：权限申请幂等与开发环境配置收尾（2026-12-13）
+
+### 18.1 权限申请 payload 规范化
+
+**语义确认**：权限码 `codes` 是无序能力集合；授权、校验、去重都不依赖顺序。
+
+**实现**：`PermissionPayload._normalize_codes` 对 codes 做 `strip`、去重、字典序排序；空集合、全空白或非字符串直接拒绝。所有新权限申请在入库前得到统一 payload 与业务指纹。
+
+**参与哈希**：`target_user`、规范化后的 `codes`、`expires_at`。相同权限集合、不同顺序或重复项得到相同 `payload_hash`。
+
+**历史数据迁移**：新增 `migrations/versions/d1e5f7a9c2b4_normalize_permission_payload.py`：
+1. 读取全部 `type='permission'` 的 `op_requests`；
+2. 规范化 codes 并按同一 canonical JSON 规则重算哈希；
+3. 若规范化后同一 `(task_id, type, payload_hash)` 出现多条，输出 `task_id/payload_hash/record_ids` 并中止，不修改任何数据；
+4. 无冲突时更新 `payload` 与 `payload_hash`；
+5. 降级为 no-op（原始顺序无法可靠还原）。
+
+### 18.2 权限申请并发创建
+
+- 新增 `OpRequestRepository.lock_business_key(task_id, request_type, payload_hash)`，使用事务级 advisory lock，在 `find_same` 之前串行化同一业务键的并发建单。
+- 既有数据库唯一索引 `uq_op_request_task_type_payload` 保持不变，仍作为最终防线；**未扩大唯一约束范围**。
+- 不同 payload 不互相阻塞；同一业务键并发请求只产生一行申请与一条审批。
+
+### 18.3 Docker Compose 环境变量解耦
+
+- `ADMIN_TOKEN` 与 `MCP_USER_TOKEN_SECRET` 从 `${VAR:?}` 改为 `${VAR:-}`，Compose 不再因缺少应用密钥而拒绝基础设施启动。
+- postgres/redis 不使用应用环境变量 anchor，`docker compose up -d postgres redis` 无需任何应用密钥。
+- api/mcp/worker/beat/migrate 仍使用该 anchor；缺少或使用开发默认密钥时，由 `APP_ENV=docker` 的配置校验在容器启动阶段拒绝（fail-closed），没有引入固定默认密钥。
+- `.env.example`、README 启动步骤同步说明两种场景。
+
+### 18.4 身份认证边界文档
+
+新增 `docs/security-boundary.md`，明确区分开发态能力与生产前置要求：
+
+- HMAC 共享密钥的信任边界：持钥方可为任意用户签发；MCP 只验签。
+- API 的 `X-User-Id` 仅开发态，生产必须替换为 JWT/OIDC。
+- 生产必须使用非对称签名，MCP Server 只持有公钥。
+- MCP 通信必须使用 TLS（建议 mTLS）。
+- 令牌不得写入日志、审计或 Trace。
+- TTL 内允许重放，写操作依赖幂等键、申请单消费与数据库唯一约束控制。
+- `jti` 当前不做一次性拒绝名单。
+
+### 18.5 修改文件
+
+| 类型 | 文件 |
+|---|---|
+| 新增 | `migrations/versions/d1e5f7a9c2b4_normalize_permission_payload.py`、`docs/security-boundary.md`、`tests/unit/test_permission_payload.py`、`tests/integration/test_permission_idempotency.py`、`tests/integration/test_compose_env.py` |
+| 修改 | `app/schemas/request_payload.py`、`app/db/repositories/workflow.py`、`app/services/workflow_service.py`、`docker-compose.yml`、`.env.example`、`README.md`、`docs/mcp-tools.md`、`tests/unit/test_config.py`、`tests/integration/test_graph_approval.py`、`tests/integration/test_migration_business_unique.py`、`PLAN.md` |
+
+### 18.6 测试结果（真实执行）
+
+| 范围 | 结果 |
+|---|---|
+| `pytest -q tests/unit` | **162 passed** |
+| `test_permission_idempotency.py` + `test_migration_business_unique.py` | **6 passed** |
+| `test_graph_approval.py`（含权限成功流程） | **9 passed** |
+| `test_compose_env.py` | **2 passed** |
+| MCP 工具/安全/幂等/部署/审计/鉴权回归 | **46 passed** |
+| 工作流并发/审批 API/协议/检查点/状态机/失败/数据完整性/Redis Celery | **34 passed** |
+| RAG/检索/catalog/admin/health | **31 passed** |
+| `test_mcp_identity.py` + `test_mcp_change_idempotency.py` | **24 passed** |
+| `ruff check app tests migrations` | All checks passed |
+| `mypy app` | Success（105 源文件） |
+| `docker compose up -d postgres redis`（不设置 MCP/ADMIN 密钥） | postgres/redis 均启动成功 |
+
+集成测试合计 **152 passed**；与单元测试合计 **314 passed，0 failed**。
+
+新增覆盖：codes 顺序不同/重复项/空白/不同集合；并发生成相同权限申请只落一行；权限申请审批→执行→回读正常流程；基础设施单独启动不要求密钥；完整应用渲染空密钥后被配置校验拒绝；迁移成功/冲突中止/不改数据/清理后可重跑。
+
+### 18.7 遗留问题与风险
+
+1. **历史权限申请重哈希**：迁移会把旧顺序的 payload 改为规范化形式；若历史数据在规范化后出现同任务同业务键冲突，迁移会中止并要求人工清理，不会自动合并。
+2. **数据迁移降级为 no-op**：原始 codes 顺序不可恢复；需要回滚时应使用数据库备份。
+3. **权限码集合的格式**：目前只做 strip/去重/排序，未限制权限码必须属于预定义清单；非法码仍由策略/能力模型在后续环节拒绝。
+4. **Compose 仍默认 `MCP_SERVICE_TOKEN=dev-mcp-token`**：该服务令牌属于既有开发默认值，未在本轮硬化为必填；生产必须替换为强随机值（已写入安全边界文档）。
+5. **应用容器缺少密钥时的失败发生在启动阶段**：`docker compose config` 本身会成功渲染空值，这是为了让基础设施命令可用；真正的 fail-closed 在 `APP_ENV=docker` 的配置校验。
+
+### 18.8 建议的人工验收
+
+1. 读 `app/schemas/request_payload.py::PermissionPayload`：确认 codes 规范化与拒绝规则。
+2. 读 `app/services/workflow_service.py::create_requests` 与 `OpRequestRepository.lock_business_key`：确认串行化位置。
+3. 读迁移 `d1e5f7a9c2b4`：确认冲突检测在更新之前、失败不修改数据。
+4. 读 `docker-compose.yml` 与 `.env.example`：确认基础设施与完整应用的密钥差异。
+5. 读 `docs/security-boundary.md`：确认开发态/生产前置要求边界。
+6. 复跑：`pytest -q tests/integration/test_permission_idempotency.py test_migration_business_unique.py test_compose_env.py`。
+

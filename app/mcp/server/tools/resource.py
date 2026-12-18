@@ -249,6 +249,7 @@ def register(server: FastMCP) -> None:
     )
     async def query_resource(
         actor: int,
+        actor_token: str,
         project_id: int | None = None,
         resource_type: ResourceTypeName | None = None,
         status: ResourceStatusName | None = None,
@@ -261,6 +262,7 @@ def register(server: FastMCP) -> None:
             QueryResourceInput,
             {
                 "actor": actor,
+                "actor_token": actor_token,
                 "project_id": project_id,
                 "resource_type": resource_type,
                 "status": status,
@@ -279,6 +281,7 @@ def register(server: FastMCP) -> None:
     )
     async def check_quota(
         actor: int,
+        actor_token: str,
         project_id: int,
         resource_type: ResourceTypeName,
         requested_cpu: float | None = None,
@@ -290,6 +293,7 @@ def register(server: FastMCP) -> None:
             CheckQuotaInput,
             {
                 "actor": actor,
+                "actor_token": actor_token,
                 "project_id": project_id,
                 "resource_type": resource_type,
                 "requested_cpu": requested_cpu,
@@ -307,6 +311,7 @@ def register(server: FastMCP) -> None:
     )
     async def create_resource_request(
         actor: int,
+        actor_token: str,
         request_id: int,
         project_id: int,
         resource_type: ResourceTypeName,
@@ -322,6 +327,7 @@ def register(server: FastMCP) -> None:
             CreateResourceRequestInput,
             {
                 "actor": actor,
+                "actor_token": actor_token,
                 "request_id": request_id,
                 "project_id": project_id,
                 "resource_type": resource_type,

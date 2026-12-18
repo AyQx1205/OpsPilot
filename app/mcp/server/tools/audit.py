@@ -42,13 +42,10 @@ async def _query_operation_history(
         except ValueError as exc:
             raise ToolFailure("INVALID_ARGUMENT", f"task_id 不是合法 UUID：{params.task_id}") from exc
         task = await ctx.session.get(Task, task_uuid)
-        if task is None:
+        # 任务级审计属于申请人个人数据：只有任务 owner 可读；
+        # 项目级审计仍按项目成员关系收敛（见下方 project_id 分支）。
+        if task is None or task.user_id != ctx.actor_id:
             raise ToolFailure("NOT_FOUND", f"任务 {params.task_id} 不存在")
-        if task.user_id != ctx.actor_id and (
-            task.project_id is None
-            or await MemberRepository(ctx.session).get(task.project_id, ctx.actor_id) is None
-        ):
-            raise ToolFailure("PERMISSION_DENIED", "无权查看该任务的审计记录")
         stmt = stmt.where(AuditLog.task_id == task_uuid)
     elif params.project_id is not None:
         role = await MemberRepository(ctx.session).role_of(params.project_id, ctx.actor_id)
@@ -76,6 +73,7 @@ def register(server: FastMCP) -> None:
     )
     async def query_operation_history(
         actor: int,
+        actor_token: str,
         task_id: str | None = None,
         project_id: int | None = None,
         action: str | None = None,
@@ -88,6 +86,7 @@ def register(server: FastMCP) -> None:
             QueryOperationHistoryInput,
             {
                 "actor": actor,
+                "actor_token": actor_token,
                 "task_id": task_id,
                 "project_id": project_id,
                 "action": action,
