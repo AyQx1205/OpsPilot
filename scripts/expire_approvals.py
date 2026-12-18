@@ -41,7 +41,11 @@ async def expire_approvals(settings: Settings, *, resume: bool) -> list[dict[str
         for item in expired:
             task_id = str(item["task_id"])
             try:
-                await resume_with_approval(task_id, settings=settings)
+                await resume_with_approval(
+                    task_id,
+                    action_version=int(item.get("action_version") or 0),
+                    settings=settings,
+                )
                 print(f"  resumed task {task_id} -> timeout")
             except Exception as exc:  # 恢复失败不影响过期结果，人工可重试
                 print(f"  resume task {task_id} failed: {exc}")

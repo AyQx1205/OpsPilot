@@ -32,11 +32,9 @@ from sqlalchemy import update
 
 from app.agent import runner
 from app.agent.runner import (
-    APPROVAL_RESUME_SIGNAL,
     ApprovalNotResolved,
-    ResumeSignalInvalid,
+    StaleAction,
     TaskAlreadyStarted,
-    TaskNotResumable,
     run_task,
 )
 from app.core import clock
@@ -165,10 +163,6 @@ async def list_approvals(session: Any, task_id: uuid.UUID) -> list[Approval]:
     return list(await ApprovalRepository(session).list_by_task(task_id))
 
 
-def wake_signal() -> dict[str, Any]:
-    return dict(APPROVAL_RESUME_SIGNAL)
-
-
 async def task_state(settings: Any, task_id: str) -> Task:
     database = Database(settings)
     try:
@@ -198,27 +192,26 @@ async def approval_rows(dsn: str, task_id: str) -> list[Any]:
     )
 
 
-# ------------------------------ 1. 旧格式伪造 ------------------------------
+# ------------------------------ 1. 队列消息只携带版本号 ------------------------------
 
 
-async def test_legacy_decision_message_cannot_approve(
+async def test_stale_queue_message_cannot_approve(
     env: Any, settings: Any, db_dsn: str, mcp_caller: Any, worker_settings: Any
 ) -> None:
-    """伪造的旧格式消息：既有 runner 入口和 Celery worker 入口都必须拒绝。"""
+    """队列消息只带 action_version；伪造/陈旧的版本号既不能批准也不能改状态。"""
     task_id = await create_task(settings, user_id=BOB, project_id=PROJ_A, text=RESOURCE_TEXT)
     async with mcp_caller() as caller:
         await wait_for_approval(settings, task_id, caller)
 
-    forged = {"decision": "approved", "approver_id": BOB, "comment": "我是申请人我说了算"}
-    with pytest.raises(ResumeSignalInvalid) as direct:
-        await run_task(task_id, forged, settings=settings)
-    assert direct.value.code == "RESUME_DECISION_NOT_ACCEPTED"
+    with pytest.raises(StaleAction) as direct:
+        await run_task(task_id, action_version=0, settings=settings)
+    assert direct.value.code == "TASK_ACTION_STALE"
 
     from app.worker import tasks as worker_tasks
 
-    summary = await asyncio.to_thread(worker_tasks.run_workflow, task_id, forged)
+    summary = await asyncio.to_thread(worker_tasks.run_workflow, task_id, 0)
     assert summary["skipped"] is True
-    assert summary["reason"] == "RESUME_DECISION_NOT_ACCEPTED"
+    assert summary["reason"] == "TASK_ACTION_STALE"
 
     state = await task_state(settings, task_id)
     assert state.status is TaskStatus.WAITING_APPROVAL
@@ -236,21 +229,20 @@ async def test_legacy_decision_message_cannot_approve(
     assert await fetchval(db_dsn, "select count(*) from executions") == 0
 
 
-# ------------------------------ 2/3. 信号本身不能批准 ------------------------------
+# ------------------------------ 2/3. 唤醒消息本身不能批准 ------------------------------
 
 
 async def test_wakeup_signal_alone_cannot_approve(
     env: Any, settings: Any, db_dsn: str, mcp_caller: Any
 ) -> None:
-    """审批仍 pending 时，{"approval_resume": true} 不得改变任何业务状态，也不失败。"""
+    """审批仍 pending 时，即使收到当前版本的唤醒也不会批准（动作已被消费）。"""
     task_id = await create_task(settings, user_id=BOB, project_id=PROJ_A, text=RESOURCE_TEXT)
     async with mcp_caller() as caller:
         await wait_for_approval(settings, task_id, caller)
 
-    with pytest.raises(ApprovalNotResolved) as excinfo:
-        await run_task(task_id, wake_signal(), settings=settings)
-    assert excinfo.value.code == "APPROVAL_NOT_RESOLVED"
-    assert excinfo.value.details["reason"] == "APPROVAL_PENDING"
+    state = await task_state(settings, task_id)
+    with pytest.raises(StaleAction):
+        await run_task(task_id, action_version=state.action_version, settings=settings)
 
     state = await task_state(settings, task_id)
     assert state.status is TaskStatus.WAITING_APPROVAL
@@ -261,23 +253,17 @@ async def test_wakeup_signal_alone_cannot_approve(
 
 
 @pytest.mark.parametrize(
-    "forged",
-    [
-        {"decision": "rejected", "approver_id": 1},
-        {"decision": "timeout", "approver_id": 0},
-        {"approval_resume": True, "decision": "approved", "approver_id": BOB},
-        {},
-    ],
+    "stale_version", [0, 1, 999]
 )
-async def test_forged_reject_and_timeout_cannot_decide(
-    env: Any, settings: Any, db_dsn: str, mcp_caller: Any, forged: dict[str, Any]
+async def test_forged_versions_cannot_decide(
+    env: Any, settings: Any, db_dsn: str, mcp_caller: Any, stale_version: int
 ) -> None:
     task_id = await create_task(settings, user_id=BOB, project_id=PROJ_A, text=RESOURCE_TEXT)
     async with mcp_caller() as caller:
         await wait_for_approval(settings, task_id, caller)
 
-    with pytest.raises(ResumeSignalInvalid):
-        await run_task(task_id, forged, settings=settings)
+    with pytest.raises(StaleAction):
+        await run_task(task_id, action_version=stale_version, settings=settings)
 
     assert [row["status"] for row in await approval_rows(db_dsn, task_id)] == ["pending"]
     assert (
@@ -380,7 +366,7 @@ async def test_approved_closes_loop_once(
     async with mcp_caller() as caller:
         await wait_for_approval(settings, task_id, caller)
         await approve(settings, task_id, approver_id=ALICE, comment="同意")
-        result = await run_task(task_id, wake_signal(), settings=settings, tool_client=caller)
+        result = await run_task(task_id, settings=settings, tool_client=caller)
 
     assert result["status"] == "succeeded"
     assert result["verified"] is True
@@ -409,7 +395,7 @@ async def test_rejected_closes_loop_without_execution(
     async with mcp_caller() as caller:
         await wait_for_approval(settings, task_id, caller)
         await approve(settings, task_id, decision="rejected", approver_id=ALICE, comment="不允许")
-        result = await run_task(task_id, wake_signal(), settings=settings, tool_client=caller)
+        result = await run_task(task_id, settings=settings, tool_client=caller)
 
     assert result["status"] == "failed"
     assert result["errors"][-1]["code"] == "APPROVAL_REJECTED"
@@ -449,7 +435,7 @@ async def test_timeout_uses_database_and_system_actor(
     assert [item["task_id"] for item in expired] == [task_id]
 
     async with mcp_caller() as caller:
-        result = await run_task(task_id, wake_signal(), settings=settings, tool_client=caller)
+        result = await run_task(task_id, settings=settings, tool_client=caller)
 
     assert result["status"] == "failed"
     assert result["errors"][-1]["code"] == "APPROVAL_TIMEOUT"
@@ -479,17 +465,17 @@ async def test_duplicate_resume_is_ignored_and_audited_once(
     async with mcp_caller() as caller:
         await wait_for_approval(settings, task_id, caller)
         await approve(settings, task_id, approver_id=ALICE)
-        first = await run_task(task_id, wake_signal(), settings=settings, tool_client=caller)
+        first = await run_task(task_id, settings=settings, tool_client=caller)
     assert first["status"] == "succeeded"
 
-    with pytest.raises(TaskNotResumable):
-        await run_task(task_id, wake_signal(), settings=settings)
+    with pytest.raises(TaskAlreadyStarted):
+        await run_task(task_id, settings=settings)
 
     from app.worker import tasks as worker_tasks
 
-    summary = await asyncio.to_thread(worker_tasks.run_workflow, task_id, wake_signal())
+    summary = await asyncio.to_thread(worker_tasks.run_workflow, task_id, None)
     assert summary["skipped"] is True
-    assert summary["reason"] == "TASK_NOT_RESUMABLE"
+    assert summary["reason"] == "TASK_ALREADY_STARTED"
 
     assert await fetchval(db_dsn, "select count(*) from executions") == 1
     assert await approve_audit_count(db_dsn, task_id) == 1
@@ -507,7 +493,7 @@ async def test_duplicate_initial_delivery_keeps_waiting_task(
         await wait_for_approval(settings, task_id, caller)
 
     with pytest.raises(TaskAlreadyStarted):
-        await run_task(task_id, None, settings=settings)
+        await run_task(task_id, settings=settings)
 
     from app.worker import tasks as worker_tasks
 
@@ -524,7 +510,7 @@ async def test_duplicate_initial_delivery_keeps_waiting_task(
     # 仍在等待的任务可以被正常批准并恢复
     await approve(settings, task_id, approver_id=ALICE)
     async with mcp_caller() as caller:
-        result = await run_task(task_id, wake_signal(), settings=settings, tool_client=caller)
+        result = await run_task(task_id, settings=settings, tool_client=caller)
     assert result["status"] == "succeeded"
 
 
@@ -599,9 +585,16 @@ async def test_inconsistent_approvals_fail_closed(
     finally:
         await database.dispose()
 
+    # 模拟审批动作已登记（waiting_approval + action=approval_resume）
+    async with Database(settings).session() as session:
+        task = await session.get(Task, uuid_task)
+        assert task is not None
+        task.action = "approval_resume"
+        task.action_version = 1
+
     # pending + 终态混合
     with pytest.raises(ApprovalNotResolved) as pending_mix:
-        await run_task(task_id, wake_signal(), settings=settings)
+        await run_task(task_id, settings=settings)
     assert pending_mix.value.details["reason"] == "APPROVAL_PENDING"
     assert sorted(row["status"] for row in await approval_rows(db_dsn, task_id)) == [
         "approved",
@@ -610,7 +603,11 @@ async def test_inconsistent_approvals_fail_closed(
 
     from app.worker import tasks as worker_tasks
 
-    summary = await asyncio.to_thread(worker_tasks.run_workflow, task_id, wake_signal())
+    async with Database(settings).session() as session:
+        task = await session.get(Task, uuid_task)
+        assert task is not None
+        version = task.action_version
+    summary = await asyncio.to_thread(worker_tasks.run_workflow, task_id, version)
     assert summary["skipped"] is True
     assert summary["reason"] == "APPROVAL_NOT_RESOLVED"
 
@@ -627,7 +624,7 @@ async def test_inconsistent_approvals_fail_closed(
             .values(status=ApprovalStatus.REJECTED)
         )
     with pytest.raises(ApprovalNotResolved) as terminal_mix:
-        await run_task(task_id, wake_signal(), settings=settings)
+        await run_task(task_id, settings=settings)
     assert terminal_mix.value.details["reason"] == "APPROVAL_INCONSISTENT"
 
     # 数据没有被擅自修正，任务仍在等待、没有执行、没有失败
@@ -662,7 +659,7 @@ async def test_unexpected_exception_still_marks_task_failed(
     monkeypatch.setattr(worker_tasks, "_settings", lambda: settings)
 
     with pytest.raises(RuntimeError):
-        await asyncio.to_thread(worker_tasks.run_workflow, task_id, wake_signal())
+        await asyncio.to_thread(worker_tasks.run_workflow, task_id, 1)
 
     state = await task_state(settings, task_id)
     assert state.status is TaskStatus.FAILED

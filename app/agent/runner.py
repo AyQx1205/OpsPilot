@@ -1,16 +1,19 @@
 """工作流执行入口。
 
-阶段三由脚本/测试直接调用；阶段六由 FastAPI 的 BackgroundTasks 调用；
-阶段七由 Celery 任务调用同一函数，图与节点不改。
-
-每次调用使用独立的 checkpointer 与连接生命周期，保证进程重启后仍能按
-thread_id 续跑，也避免跨事件循环复用连接。图运行结束后由
-`task_service.apply_graph_result` 把状态写回 `tasks` / `task_events`。
+执行互斥与一致性（OPS-004）：
+1. 同一任务在 PostgreSQL 上持有 session 级 advisory lock，图执行全程不释放；
+   Worker 崩溃连接断开时自动释放；
+2. `tasks` 上的租约（owner/token/expiry）通过原子 UPDATE 抢占，并按 TTL/3 心跳续租；
+3. 所有结果写入都带 `lease_token` 做 fencing：旧 Worker 抛 `LeaseLost`，零写入；
+4. 队列消息只携带 `task_id` 与 `action_version`；实际动作由数据库中的 `tasks.action`
+   决定（run / clarify_resume / approval_resume）；
+5. 接管前先读 checkpoint：图已完成但任务未投影时直接幂等投影，不重复执行图。
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import threading
 import uuid
@@ -24,7 +27,6 @@ from app.agent.llm import build_llm_client
 from app.agent.state import OpsState
 from app.core.config import Settings, get_settings
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
-from app.core.redis import RedisClient
 from app.db.checkpoint import postgres_checkpointer
 from app.db.models.enums import TaskStatus
 from app.db.models.workflow import Task
@@ -32,9 +34,13 @@ from app.db.session import Database
 from app.mcp.client.manager import MCPToolClient
 from app.observability.tracing import build_observation, trace_metadata
 from app.rag.retriever import HybridRetriever
+from app.services import lease_service as lease
 from app.services import workflow_service as wf
-from app.services.lock_service import optional_task_lock
-from app.services.task_service import apply_graph_result, extract_interrupt
+from app.services.task_service import (
+    apply_graph_result,
+    extract_interrupt,
+    mark_task_failed_fenced,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,11 +98,7 @@ LEGACY_APPROVAL_FIELDS: frozenset[str] = frozenset(
 
 
 class SkippableDelivery(Exception):
-    """可安全忽略的失效投递：确认消息、记录告警，但不得改变任务与审批状态。
-
-    具体原因由子类的 `code` 表达；`task_dispatch` / `worker` 只对这个标记基类
-    做跳过处理，其余异常仍按真正的执行失败收尾。
-    """
+    """可安全忽略的失效投递：确认消息、记录告警，但不得改变任务与审批状态。"""
 
     code: str = "DELIVERY_SKIPPED"
 
@@ -121,44 +123,12 @@ class ApprovalNotResolved(SkippableDelivery, ConflictError):
     """数据库里还没有完整、一致的审批决定，不能恢复审批节点。"""
 
 
-# 恢复入参键 -> (任务必须处于的状态, 待恢复中断类型)
-RESUME_EXPECTATIONS: dict[str, tuple[TaskStatus, str]] = {
-    APPROVAL_RESUME_KEY: (TaskStatus.WAITING_APPROVAL, "approval"),
-    "values": (TaskStatus.WAITING_INPUT, "clarify"),
-}
+class StaleAction(SkippableDelivery, ConflictError):
+    """消息的 action_version 落后于数据库（重复/迟到的队列消息）。"""
 
 
-def _resume_expectation(resume_value: dict[str, Any]) -> tuple[TaskStatus, str]:
-    """校验恢复信号形状并返回它应恢复的中断；任何多余/旧格式字段都拒绝。"""
-    if not isinstance(resume_value, dict) or not resume_value:
-        raise ResumeSignalInvalid(
-            "恢复参数必须是非空对象",
-            code="RESUME_SIGNAL_INVALID",
-        )
-    if APPROVAL_RESUME_KEY in resume_value:
-        # 审批恢复信号必须是固定、唯一的标记：不允许夹带决定内容
-        if resume_value != APPROVAL_RESUME_SIGNAL:
-            raise ResumeSignalInvalid(
-                "审批恢复信号只允许 {\"approval_resume\": true}，不得携带审批决定",
-                code="RESUME_SIGNAL_INVALID",
-            )
-        return RESUME_EXPECTATIONS[APPROVAL_RESUME_KEY]
-    if "values" in resume_value:
-        if set(resume_value) != {"values"}:
-            raise ResumeSignalInvalid(
-                "澄清恢复信号只允许 {\"values\": {...}}，不得携带其他字段",
-                code="RESUME_SIGNAL_INVALID",
-            )
-        return RESUME_EXPECTATIONS["values"]
-    if LEGACY_APPROVAL_FIELDS & set(resume_value):
-        raise ResumeSignalInvalid(
-            "审批决定必须通过领域命令写入数据库；旧格式恢复消息已不再被接受",
-            code="RESUME_DECISION_NOT_ACCEPTED",
-        )
-    raise ResumeSignalInvalid(
-        "恢复参数必须包含 approval_resume 或 values",
-        code="RESUME_SIGNAL_INVALID",
-    )
+class LeaseHeld(SkippableDelivery, ConflictError):
+    """任务租约仍由其他 Worker 持有（存活或尚未过期）。"""
 
 
 def build_initial_state(task: Task) -> OpsState:
@@ -180,15 +150,82 @@ def pending_interrupt(result: dict[str, Any]) -> dict[str, Any] | None:
     return extract_interrupt(result)
 
 
+async def _renew_loop(
+    session_factory: Any, *, task_id: uuid.UUID, token: str, ttl: int, stop: asyncio.Event
+) -> None:
+    interval = max(1.0, ttl / 3)
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+            return
+        except TimeoutError:
+            pass
+        try:
+            async with session_factory() as session:
+                renewed = await lease.renew_task_lease(
+                    session, task_id=task_id, token=token, ttl_seconds=ttl
+                )
+                await session.commit()
+            if not renewed:
+                logger.warning(
+                    "lease.heartbeat_lost",
+                    extra={"event": "lease", "task_id": str(task_id)},
+                )
+                return
+        except Exception:
+            # 续租失败不立即中止图执行：下一次心跳或写入 fencing 会兜底
+            logger.warning(
+                "lease.heartbeat_error",
+                extra={"event": "lease", "task_id": str(task_id)},
+            )
+
+
+async def _snapshot(graph: Any, config: RunnableConfig) -> Any:
+    try:
+        return await graph.aget_state(config)
+    except Exception:
+        logger.warning("agent.checkpoint_snapshot_failed", extra={"event": "task"})
+        return None
+
+
+def _snapshot_result(snapshot: Any) -> dict[str, Any] | None:
+    """图已完成（或已中断）但任务未投影时，从 checkpoint 重建投影结果。"""
+    if snapshot is None:
+        return None
+    values = dict(getattr(snapshot, "values", None) or {})
+    if not values:
+        return None
+    interrupts = tuple(getattr(snapshot, "interrupts", None) or ())
+    next_nodes = tuple(getattr(snapshot, "next", None) or ())
+    if interrupts:
+        return {**values, "__interrupt__": list(interrupts)}
+    if next_nodes:
+        # 图执行到一半崩溃：等待调用方以 None 继续，而不是直接投影
+        return None
+    return values
+
+
+def _resume_expectation(action: str) -> tuple[TaskStatus, str]:
+    if action == lease.ACTION_APPROVAL_RESUME:
+        return TaskStatus.WAITING_APPROVAL, "approval"
+    if action == lease.ACTION_CLARIFY_RESUME:
+        return TaskStatus.WAITING_INPUT, "clarify"
+    raise BadRequestError(f"未知任务动作：{action}")
+
+
 async def run_task(
     task_id: str,
-    resume_value: dict[str, Any] | None = None,
     *,
+    action_version: int | None = None,
     settings: Settings | None = None,
     tool_client: Any = None,
     retriever: HybridRetriever | None = None,
 ) -> dict[str, Any]:
-    """执行或恢复一次任务工作流，返回图最终状态。"""
+    """执行或恢复一次任务工作流，返回图最终状态。
+
+    `action_version` 为空时（脚本/测试直接调用）接受数据库当前动作；
+    来自队列的调用必须携带版本号，版本落后直接跳过。
+    """
     resolved = settings or get_settings()
     try:
         task_uuid = uuid.UUID(task_id)
@@ -196,47 +233,73 @@ async def run_task(
         raise BadRequestError(f"task_id 不是合法 UUID：{task_id}") from exc
 
     database = Database(resolved)
-    try:
-        async with database.session() as session:
-            task = await session.get(Task, task_uuid)
-            if task is None:
-                raise TaskNotFound(f"任务 {task_id} 不存在", code="TASK_NOT_FOUND")
-            if resume_value is None:
-                if task.status not in (TaskStatus.QUEUED, TaskStatus.RUNNING):
-                    raise TaskAlreadyStarted(
-                        f"任务 {task_id} 当前状态为 {task.status}，不能重新执行",
-                        code="TASK_ALREADY_STARTED",
-                        details={"status": task.status.value},
+    async with database.session() as session:
+        task = await session.get(Task, task_uuid)
+        if task is None:
+            raise TaskNotFound(f"任务 {task_id} 不存在", code="TASK_NOT_FOUND")
+
+        if action_version is not None:
+            if int(task.action_version) != int(action_version):
+                raise StaleAction(
+                    f"任务 {task_id} 的动作版本已变为 {task.action_version}，"
+                    f"消息版本 {action_version} 已过期",
+                    code="TASK_ACTION_STALE",
+                    details={
+                        "expected": int(task.action_version),
+                        "received": int(action_version),
+                    },
+                )
+            if task.action == lease.ACTION_IDLE:
+                raise StaleAction(
+                    f"任务 {task_id} 的动作已被消费，忽略重复唤醒",
+                    code="TASK_ACTION_STALE",
+                )
+
+        # 老数据/直接调用：action 仍为 idle 时按初始 run 处理
+        action = task.action if task.action in lease.VALID_ACTIONS else lease.ACTION_RUN
+        if action == lease.ACTION_IDLE:
+            action = lease.ACTION_RUN
+
+        if action == lease.ACTION_RUN:
+            if task.status not in (TaskStatus.QUEUED, TaskStatus.RUNNING):
+                raise TaskAlreadyStarted(
+                    f"任务 {task_id} 当前状态为 {task.status}，不能重新执行",
+                    code="TASK_ALREADY_STARTED",
+                    details={"status": task.status.value},
+                )
+        else:
+            expected_status, expected_type = _resume_expectation(action)
+            pending_type = str((task.pending or {}).get("type") or "")
+            if task.status is not expected_status or pending_type != expected_type:
+                raise TaskNotResumable(
+                    f"任务 {task_id} 当前状态为 {task.status.value}，"
+                    f"待恢复中断为 {pending_type or '无'}，不能按 {expected_type} 恢复",
+                    code="TASK_NOT_RESUMABLE",
+                    details={
+                        "status": task.status.value,
+                        "pending_type": pending_type or None,
+                        "expected_type": expected_type,
+                    },
+                )
+            if action == lease.ACTION_APPROVAL_RESUME:
+                resolution, reason = await wf.resolve_task_approvals(
+                    session, task_id=task_uuid
+                )
+                if resolution is None:
+                    raise ApprovalNotResolved(
+                        f"审批决定尚未完整落库（{reason}），不能恢复工作流",
+                        code="APPROVAL_NOT_RESOLVED",
+                        details={"reason": reason},
                     )
-            else:
-                # 恢复必须与"当前状态 + 待恢复中断类型"同时匹配，防止用错动作恢复
-                expected_status, expected_type = _resume_expectation(resume_value)
-                pending_type = str((task.pending or {}).get("type") or "")
-                if task.status is not expected_status or pending_type != expected_type:
-                    raise TaskNotResumable(
-                        f"任务 {task_id} 当前状态为 {task.status.value}，"
-                        f"待恢复中断为 {pending_type or '无'}，不能按 {expected_type} 恢复",
-                        code="TASK_NOT_RESUMABLE",
-                        details={
-                            "status": task.status.value,
-                            "pending_type": pending_type or None,
-                            "expected_type": expected_type,
-                        },
-                    )
-                if expected_type == "approval":
-                    # 把信号交给图之前先确认数据库里已有完整、一致的审批决定
-                    resolution, reason = await wf.resolve_task_approvals(
-                        session, task_id=task_uuid
-                    )
-                    if resolution is None:
-                        raise ApprovalNotResolved(
-                            f"审批决定尚未完整落库（{reason}），不能恢复工作流",
-                            code="APPROVAL_NOT_RESOLVED",
-                            details={"reason": reason},
-                        )
-            initial = build_initial_state(task)
-    finally:
-        await database.dispose()
+
+        initial = build_initial_state(task)
+        clarify_input = dict(task.clarify_input or {})
+
+    if action == lease.ACTION_CLARIFY_RESUME and not clarify_input:
+        raise TaskNotResumable(
+            f"任务 {task_id} 缺少已接受的补充参数，不能恢复",
+            code="TASK_NOT_RESUMABLE",
+        )
 
     llm = build_llm_client(resolved)
     observation = build_observation(resolved)
@@ -251,7 +314,6 @@ async def run_task(
         ),
         "run_name": f"opspilot.task.{task_id[:8]}",
     }
-    payload: Any = Command(resume=resume_value) if resume_value is not None else initial
 
     owned_client = tool_client is None
     rag = retriever or await get_shared_retriever(resolved)
@@ -260,18 +322,41 @@ async def run_task(
         resolved, user_id=task_user_id if isinstance(task_user_id, int) else None
     )
     graph_database = Database(resolved)
-    lock_redis = RedisClient(resolved)
+    ttl = resolved.task_lease_ttl_seconds
+    lease_owner = lease.default_owner()
+    heartbeat_stop = asyncio.Event()
+    heartbeat_task: asyncio.Task[None] | None = None
+    claimed: lease.TaskLease | None = None
     try:
-        # 任务级互斥：同一任务同一时刻只允许一个执行者（Redis 不可用时降级放行）
-        async with optional_task_lock(
-            lock_redis, task_id, ttl_seconds=resolved.task_lock_ttl_seconds
-        ) as acquired:
-            if not acquired:
+        async with lease.task_advisory_lock(database, task_uuid) as locked:
+            if not locked:
                 raise ConflictError(
-                    f"任务 {task_id} 正在执行中，请稍后重试",
+                    f"任务 {task_id} 正在由其他执行者处理",
                     code="TASK_LOCKED",
                     details={"task_id": task_id},
                 )
+            async with graph_database.session() as session:
+                claimed = await lease.claim_task_lease(
+                    session,
+                    task_id=task_uuid,
+                    owner=lease_owner,
+                    ttl_seconds=ttl,
+                )
+            if claimed is None:
+                raise LeaseHeld(
+                    f"任务 {task_id} 的租约仍由其他 Worker 持有",
+                    code="TASK_LEASE_HELD",
+                )
+            heartbeat_task = asyncio.create_task(
+                _renew_loop(
+                    graph_database.session_factory,
+                    task_id=task_uuid,
+                    token=claimed.token,
+                    ttl=ttl,
+                    stop=heartbeat_stop,
+                )
+            )
+
             async with postgres_checkpointer(resolved) as checkpointer:
                 graph = build_graph(
                     llm=llm,
@@ -282,46 +367,125 @@ async def run_task(
                     session_factory=graph_database.session_factory,
                     settings=resolved,
                 )
+                lease_token_handle = lease.CURRENT_LEASE_TOKEN.set(claimed.token)
+
+                result: dict[str, Any] | None = None
+                if action == lease.ACTION_APPROVAL_RESUME:
+                    snapshot = await _snapshot(graph, config)
+                    if snapshot is None or not tuple(
+                        getattr(snapshot, "next", None) or ()
+                    ):
+                        raise TaskNotResumable(
+                            f"任务 {task_id} 缺少可恢复的图检查点",
+                            code="TASK_NOT_RESUMABLE",
+                        )
+                    payload: Any = Command(resume=dict(APPROVAL_RESUME_SIGNAL))
+                elif action == lease.ACTION_CLARIFY_RESUME:
+                    snapshot = await _snapshot(graph, config)
+                    if snapshot is None or not tuple(
+                        getattr(snapshot, "next", None) or ()
+                    ):
+                        raise TaskNotResumable(
+                            f"任务 {task_id} 缺少可恢复的图检查点",
+                            code="TASK_NOT_RESUMABLE",
+                        )
+                    payload = Command(resume={"values": clarify_input})
+                else:
+                    snapshot = await _snapshot(graph, config)
+                    rebuilt = _snapshot_result(snapshot)
+                    if rebuilt is not None:
+                        # 图已完成/已中断但任务未投影：幂等投影，不重复执行
+                        result = rebuilt
+                        payload = None
+                    elif snapshot is not None and (getattr(snapshot, "values", None) or {}):
+                        payload = None
+                    else:
+                        payload = initial
+
                 try:
-                    result = dict(await graph.ainvoke(payload, config))
-                except wf.ApprovalResolutionUnavailable as exc:
-                    # 图内的审批节点同样是 fail-closed：决定缺失/不一致时不继续执行，
-                    # 交给调用方按"可忽略投递"处理，而不是把等待中的任务判为失败
-                    raise ApprovalNotResolved(exc.message, code=exc.code) from exc
+                    if result is None:
+                        try:
+                            result = dict(await graph.ainvoke(payload, config))
+                        except wf.ApprovalResolutionUnavailable as exc:
+                            raise ApprovalNotResolved(exc.message, code=exc.code) from exc
+                finally:
+                    lease.CURRENT_LEASE_TOKEN.reset(lease_token_handle)
+
             async with graph_database.session() as session:
-                await apply_graph_result(session, task_id=task_uuid, result=result)
+                await apply_graph_result(
+                    session,
+                    task_id=task_uuid,
+                    result=result,
+                    lease_token=claimed.token,
+                )
+            return result
+    except lease.LeaseLost:
+        raise
+    except SkippableDelivery:
+        raise
+    except Exception:
+        # 未预期异常：在持有租约时做一次 fenced 失败收尾（旧 Worker 会被拒绝）
+        if claimed is not None:
+            try:
+                async with graph_database.session() as session:
+                    await mark_task_failed_fenced(
+                        session,
+                        task_id=task_uuid,
+                        code="WORKFLOW_ERROR",
+                        message="工作流执行异常",
+                        lease_token=claimed.token,
+                    )
+            except lease.LeaseLost:
+                logger.warning(
+                    "agent.fenced_failure_skipped",
+                    extra={"event": "task", "task_id": task_id},
+                )
+            except Exception:
+                logger.exception(
+                    "agent.fenced_failure_error",
+                    extra={"event": "task", "task_id": task_id},
+                )
+        raise
     finally:
+        heartbeat_stop.set()
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            with contextlib.suppress(BaseException):
+                await heartbeat_task
+        if claimed is not None:
+            try:
+                async with graph_database.session() as session:
+                    await lease.release_task_lease(
+                        session, task_id=task_uuid, token=claimed.token
+                    )
+            except Exception:
+                logger.warning(
+                    "lease.release_failed",
+                    extra={"event": "lease", "task_id": task_id},
+                )
         # 共享检索栈由进程持有，不在单次任务结束时关闭
         if owned_client:
             await client.close()
         await graph_database.dispose()
-        await lock_redis.close()
+        await database.dispose()
         observation.flush()
-
-    interrupt_payload = pending_interrupt(result)
-    logger.info(
-        "agent.run_finished",
-        extra={
-            "event": "run_finished",
-            "task_id": task_id,
-            "tool": interrupt_payload.get("type") if interrupt_payload else None,
-            "status": result.get("status"),
-        },
-    )
-    return result
 
 
 async def resume_with_clarification(
-    task_id: str, values: dict[str, Any], *, settings: Settings | None = None
+    task_id: str,
+    *,
+    action_version: int | None = None,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """用户补充参数后恢复工作流。"""
-    if not values:
-        raise BadRequestError("补充内容不能为空")
-    return await run_task(task_id, {"values": values}, settings=settings)
+    """用户补充参数已由 API 原子接受后，恢复工作流。"""
+    return await run_task(task_id, action_version=action_version, settings=settings)
 
 
 async def resume_with_approval(
-    task_id: str, *, settings: Settings | None = None
+    task_id: str,
+    *,
+    action_version: int | None = None,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
     """审批决定已落库后恢复工作流：只发固定唤醒信号，不携带任何决定内容。"""
-    return await run_task(task_id, dict(APPROVAL_RESUME_SIGNAL), settings=settings)
+    return await run_task(task_id, action_version=action_version, settings=settings)

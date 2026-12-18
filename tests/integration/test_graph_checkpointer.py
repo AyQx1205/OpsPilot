@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.agent.runner import APPROVAL_RESUME_SIGNAL, pending_interrupt, run_task
+from app.agent.runner import pending_interrupt, run_task
 from app.core import clock
 from app.core.clock import FrozenClock
 from app.db.models.enums import TaskStatus
@@ -92,7 +92,6 @@ async def test_resume_after_new_graph_instance(
             await decide(settings, task_id, approver_id=ALICE)
             second = await run_task(
                 task_id,
-                dict(APPROVAL_RESUME_SIGNAL),
                 settings=settings,
                 tool_client=caller,
             )

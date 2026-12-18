@@ -130,7 +130,20 @@ Authorization: Bearer <JWT>（AUTH_MODE=oidc_jwt，验签后取 sub）
 - **网络隔离**：Compose 未定义自定义网络策略/防火墙规则；依赖部署环境网络边界。
 - **审计**：本轮未新增“谁修改了基础设施配置”的审计记录，配置校验失败只写启动错误日志。
 
-## 8. 相关代码
+## 8. 任务执行一致性与并发（OPS-004）
+
+| 控制 | 实现 | 边界 |
+|---|---|---|
+| 执行互斥 | 任务级 PostgreSQL session advisory lock，图执行全程持有 | 连接断开自动释放；Redis 不再参与正确性判定，故障不放行 |
+| 执行租约 | `lease_owner/lease_token/lease_expires_at` 原子抢占 + TTL/3 心跳 | 过期后可被接管；旧 Worker 写入被 fence 拒绝（`LEASE_LOST`） |
+| 结果 fencing | Task / Request / Execution / Event 写入校验 `lease_token` | 旧 Worker 零写入；不覆盖新 Worker 的终态 |
+| 持久动作 | `tasks.action` + `action_version`；队列仅传 task_id + 版本 | 重复/迟到消息按版本跳过；不依赖消息内容授权 |
+| clarify 令牌 | 中断发放一次性 `resume_token`，API 原子消费 | 重复/迟到提交 409；上一轮令牌不能恢复下一轮 |
+| checkpoint 对账 | 接管时读 snapshot，已完成则幂等投影 | 不重复执行已完成的副作用 |
+| 结果不确定 | 传输中断写 `executions.status=unknown` + `EXECUTION_UNKNOWN` | 不谎报失败、不伪装回滚；申请保持未终结状态待人工核对 |
+| 恢复扫描 | beat 扫描 queued 未投递与 running 过期租约 | 只是重新投递，互斥仍由 advisory lock + 租约保证 |
+
+## 9. 相关代码
 
 - 令牌签发/验签：[app/mcp/auth.py](../app/mcp/auth.py)
 - 服务端身份校验：[app/mcp/server/guard.py](../app/mcp/server/guard.py)
@@ -140,5 +153,7 @@ Authorization: Bearer <JWT>（AUTH_MODE=oidc_jwt，验签后取 sub）
 - 审批恢复信号与跳过判断：[app/agent/runner.py](../app/agent/runner.py)、[app/services/task_dispatch.py](../app/services/task_dispatch.py)、[app/worker/tasks.py](../app/worker/tasks.py)
 - 配置硬化：[app/core/config.py](../app/core/config.py)
 - 配置生成：[scripts/generate_env.py](../scripts/generate_env.py)
+- 租约与 advisory lock：[app/services/lease_service.py](../app/services/lease_service.py)
+- 任务状态落库与对账：[app/services/task_service.py](../app/services/task_service.py)
 - Compose：[docker-compose.yml](../docker-compose.yml)、[docker-compose.dev.yml](../docker-compose.dev.yml)
 - 工具契约：[docs/mcp-tools.md](mcp-tools.md)

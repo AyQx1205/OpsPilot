@@ -46,7 +46,12 @@ def build_celery_app(settings: Settings | None = None) -> Celery:
         "expire-approvals": {
             "task": "app.worker.tasks.expire_approvals",
             "schedule": schedule(run_every=resolved.approval_scan_seconds),
-        }
+        },
+        # 轻量恢复扫描：queued 未投递成功 / running 租约过期
+        "recover-stale-tasks": {
+            "task": "app.worker.tasks.recover_stale_tasks",
+            "schedule": schedule(run_every=60),
+        },
     }
     return app
 

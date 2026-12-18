@@ -36,11 +36,12 @@ from app.db.models.enums import (
     ExecutionStatus,
     RequestStatus,
     RequestType,
+    TaskStatus,
     UserRole,
 )
 from app.db.models.projects import Project
 from app.db.models.users import User
-from app.db.models.workflow import Approval, Execution, OpRequest
+from app.db.models.workflow import Approval, Execution, OpRequest, Task
 from app.db.repositories.projects import MemberRepository, ProjectRepository
 from app.db.repositories.workflow import (
     ApprovalRepository,
@@ -529,6 +530,13 @@ async def record_approval_decision(
                 detail={"comment": comment, "decision": decision},
             )
         )
+    # 与审批决定同事务登记 approval_resume 动作：消息只携带版本号，决定已落库
+    task = await session.get(Task, target.task_id, with_for_update=True)
+    action_version = None
+    if task is not None:
+        task.action = "approval_resume"
+        task.action_version = int(task.action_version) + 1
+        action_version = int(task.action_version)
     await session.flush()
     return {
         "task_id": target.task_id,
@@ -539,6 +547,7 @@ async def record_approval_decision(
         "approval_ids": [item.id for item in approvals],
         "request_ids": request_ids,
         "changed": len(approvals),
+        "action_version": action_version,
     }
 
 
@@ -603,6 +612,7 @@ async def expire_approvals(session: AsyncSession, *, now: datetime) -> list[dict
     # 行锁 + 条件更新：与人工审批竞争时只有一方能完成状态迁移
     rows = await ApprovalRepository(session).list_pending_expired(now, for_update=True)
     expired: list[dict[str, Any]] = []
+    versions: dict[uuid.UUID, int] = {}
     for approval in rows:
         approval.status = ApprovalStatus.EXPIRED
         approval.decided_at = now
@@ -630,8 +640,24 @@ async def expire_approvals(session: AsyncSession, *, now: datetime) -> list[dict
                 "approval_id": approval.id,
                 "request_id": approval.request_id,
                 "task_id": str(approval.task_id),
+                "action_version": None,
             }
         )
+        versions.setdefault(approval.task_id, 0)
+    # 超时结果与 approval_resume 动作同事务登记（同一任务只递增一次版本）
+    for task_id, _ in versions.items():
+        task = await session.get(Task, task_id, with_for_update=True)
+        if task is None or task.status in (
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        ):
+            continue
+        task.action = "approval_resume"
+        task.action_version = int(task.action_version) + 1
+        versions[task_id] = int(task.action_version)
+    for item in expired:
+        item["action_version"] = versions.get(uuid.UUID(str(item["task_id"])), 0)
     await session.flush()
     return expired
 
@@ -681,8 +707,14 @@ async def claim_step(
     tool: str,
     key: str,
     args: dict[str, Any],
+    expected_lease_token: str | None = None,
 ) -> Execution:
-    """领取一个执行步骤：同键串行化，已成功则直接复用。"""
+    """领取一个执行步骤：同键串行化，已成功则直接复用。
+
+    传入 `expected_lease_token` 时先校验任务租约，旧 Worker 抛 `LeaseLost` 且零写入。
+    """
+    if expected_lease_token is not None:
+        await _assert_lease_fenced(session, task_id=task_id, token=expected_lease_token)
     repository = ExecutionRepository(session)
     await repository.lock_key(key)
     execution = await repository.get_by_key(key)
@@ -696,6 +728,7 @@ async def claim_step(
             status=ExecutionStatus.RUNNING,
             request_payload=args,
             attempt=1,
+            lease_token=expected_lease_token,
         )
         session.add(execution)
     elif execution.status != ExecutionStatus.SUCCEEDED:
@@ -705,6 +738,7 @@ async def claim_step(
         execution.error_code = None
         execution.error_message = None
         execution.request_payload = args
+        execution.lease_token = expected_lease_token or execution.lease_token
     await session.flush()
     return execution
 
@@ -718,10 +752,27 @@ async def finish_step(
     code: str | None = None,
     message: str | None = None,
     now: datetime,
+    status: ExecutionStatus | None = None,
 ) -> None:
-    execution.status = ExecutionStatus.SUCCEEDED if ok else ExecutionStatus.FAILED
+    if status is not None:
+        execution.status = status
+    else:
+        execution.status = ExecutionStatus.SUCCEEDED if ok else ExecutionStatus.FAILED
     execution.response_payload = data
     execution.error_code = None if ok else code
     execution.error_message = None if ok else message
     execution.finished_at = now
     await session.flush()
+
+
+async def _assert_lease_fenced(
+    session: AsyncSession, *, task_id: uuid.UUID, token: str
+) -> None:
+    """执行台账写入前的租约 fence（与任务结果写入使用同一 token）。"""
+    from app.services.lease_service import LeaseLost
+
+    task = await session.get(Task, task_id, with_for_update=True)
+    if task is None or task.lease_token != token:
+        raise LeaseLost(str(task_id))
+    if task.lease_expires_at is not None and task.lease_expires_at < clock.now():
+        raise LeaseLost(str(task_id), "任务租约已过期，拒绝写入")

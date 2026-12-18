@@ -22,9 +22,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.agent.nodes.context import make_gather
 from app.agent.state import OpsState, StepResult
 from app.core.ids import idempotency_key as make_idempotency_key
-from app.db.models.enums import RequestStatus
+from app.db.models.enums import ExecutionStatus, RequestStatus
 from app.db.repositories.workflow import mark_request_status
 from app.mcp.schemas import ERROR_CODES
+from app.services import lease_service
 from app.services import workflow_service as wf
 
 logger = logging.getLogger(__name__)
@@ -159,14 +160,19 @@ def build_plan(state: OpsState) -> list[dict[str, Any]]:
     return plan
 
 
-def _failed(step: dict[str, Any], code: str, message: str) -> StepResult:
+def _failed(
+    step: dict[str, Any], code: str, message: str, *, uncertain: bool = False
+) -> StepResult:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if uncertain:
+        error["uncertain"] = True
     return {
         "step_no": step["step_no"],
         "tool": step["tool"],
         "ok": False,
         "idempotency_key": step["idempotency_key"],
         "data": None,
-        "error": {"code": code, "message": message},
+        "error": error,
     }
 
 
@@ -177,6 +183,7 @@ async def _run_step(
     task_id: uuid.UUID,
     step: dict[str, Any],
     settings: Any,
+    lease_token: str | None = None,
 ) -> StepResult:
     key = str(step["idempotency_key"])
     args = dict(step["args"])
@@ -189,6 +196,7 @@ async def _run_step(
             tool=str(step["tool"]),
             key=key,
             args=args,
+            expected_lease_token=lease_token,
         )
         if execution.status.value == "succeeded" and execution.response_payload is not None:
             replay = dict(execution.response_payload)
@@ -226,20 +234,28 @@ async def _run_step(
                     tool=str(step["tool"]),
                     key=key,
                     args=args,
+                    expected_lease_token=lease_token,
+                )
+                # 传输超时/连接中断等结果不确定：可能已提交副作用，标记 unknown
+                uncertain = code in {"MCP_UNAVAILABLE", "EXECUTION_TIMEOUT"} or (
+                    "timeout" in code.lower()
                 )
                 await wf.finish_step(
                     session,
                     execution=execution,
                     ok=False,
-                    code=code,
+                    code="EXECUTION_UNKNOWN" if uncertain else code,
                     message=str(exc),
                     now=wf.business_now(settings),
+                    status=ExecutionStatus.UNKNOWN if uncertain else None,
                 )
-                if isinstance(step["request_id"], int):
+                if isinstance(step["request_id"], int) and not uncertain:
                     await mark_request_status(
                         session, [step["request_id"]], RequestStatus.FAILED
                     )
-            return _failed(step, code, str(exc))
+            return _failed(
+                step, "EXECUTION_UNKNOWN" if uncertain else code, str(exc), uncertain=uncertain
+            )
 
         async with wf.transaction(factory) as session:
             execution = await wf.claim_step(
@@ -250,6 +266,7 @@ async def _run_step(
                 tool=str(step["tool"]),
                 key=key,
                 args=args,
+                expected_lease_token=lease_token,
             )
             await wf.finish_step(
                 session,
@@ -280,6 +297,8 @@ async def _run_step(
 
 def make_execute(factory: SessionFactory | None, settings: Any, tool_client: Any) -> NodeFn:
     async def execute(state: OpsState) -> dict[str, Any]:
+        # 租约 token 由 runner 写入 contextvar，节点签名保持与其它节点一致
+        lease_token = lease_service.CURRENT_LEASE_TOKEN.get()
         task_id = _task_uuid(state.get("task_id"))
         if factory is None or settings is None or task_id is None:
             return {
@@ -344,7 +363,12 @@ def make_execute(factory: SessionFactory | None, settings: Any, tool_client: Any
                         )
                 break
             result = await _run_step(
-                factory, tool_client, task_id=task_id, step=step, settings=settings
+                factory,
+                tool_client,
+                task_id=task_id,
+                step=step,
+                settings=settings,
+                lease_token=lease_token,
             )
             results.append(result)
             if not result["ok"]:
@@ -475,6 +499,12 @@ def derive_status(state: OpsState) -> tuple[str, dict[str, Any] | None]:
     if any(not item.get("ok") for item in step_results):
         failed = next(item for item in step_results if not item.get("ok"))
         error = failed.get("error") or {}
+        if error.get("uncertain"):
+            # 结果不确定：可能已提交副作用，不能声称失败/回滚，交人工核对
+            return "failed", {
+                "code": "EXECUTION_UNKNOWN",
+                "message": str(error.get("message") or "执行结果不确定，需人工核对"),
+            }
         return "failed", {
             "code": str(error.get("code") or "EXECUTION_FAILED"),
             "message": str(error.get("message") or "工具执行失败"),

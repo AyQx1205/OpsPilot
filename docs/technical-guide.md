@@ -92,7 +92,8 @@ app/
 | 工作流服务 | `app/services/workflow_service.py` | 取证、建单、审批决策 CAS、执行台账、超时过期 | 供节点与 API 调用 |
 | 任务状态 | `app/services/task_service.py` | 把图结果映射到 `tasks`/`task_events` | `apply_graph_result` |
 | 调度 | `app/services/task_dispatch.py` | inline / celery 双模式、broker 故障 503、失败落库 | `enqueue_*` |
-| Redis 能力 | `app/services/{lock,cache,idempotency}_service.py` | 任务锁、只读缓存、提交幂等 | 上下文管理器/读写函数 |
+| 执行租约 | `app/services/lease_service.py` | advisory lock、租约抢占/续租、动作版本、clarify 一次性令牌 | 供 runner/worker/API 调用 |
+| Redis 能力 | `app/services/{lock,cache,idempotency}_service.py` | 只读缓存、提交幂等（任务互斥由 PostgreSQL advisory lock + 租约保证，Redis 故障不放行） | 上下文管理器/读写函数 |
 | MCP Server | `app/mcp/server/{guard,tools/*,app}.py` | 10 工具、双层鉴权、幂等审计、统一信封 | MCP 工具 |
 | MCP Client | `app/mcp/client/manager.py` | 会话复用、信封解析、传输重试 | `call_tool` 返回 data |
 | 仓储 | `app/db/repositories/*.py` | 单表/聚合查询、分页、每日单号、重复申请 | 数据访问 |
@@ -328,6 +329,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 3. **迁移**：`alembic upgrade head` 必须在新库/新容器上先执行；`alembic check` 可校验模型与迁移是否漂移。
 4. **索引**：`ingest_kb.py` 幂等，但 Milvus Lite 是**单进程文件锁**——API 与脚本同时跑时，脚本侧 RAG 会降级（日志 `rag.vector_store_unavailable`），不影响审批与执行。
 5. **重复演示**：资源会累计占用 `proj-a` 配额；配额耗尽后申请会被 `QUOTA_EXCEEDED` 拒绝，需要备份后重建数据卷（此操作会清空数据，先确认备份）。
+5.1 **执行租约**：`TASK_LEASE_TTL_SECONDS`（默认 60）决定租约过期与心跳间隔（TTL/3）。租约过期后恢复扫描会重新投递；结果写入必须携带匹配 `lease_token`，旧 Worker 会被拒绝。传输不确定的结果写入 `executions.status=unknown`，需人工核对，不会被改写成 failed。
 6. **变更窗口**：部署业务在工作日 10:00–18:00 之外、以及每月最后一个工作日会被拒绝，这是预期行为而非故障。
 7. **Windows 事件循环**：psycopg 异步要求 SelectorEventLoop。`app/__init__.py` 在导入时切策略；uvicorn 自建 Proactor 循环时由
    `app/core/compat.py::run_with_compatible_loop` 把工作流放到独立 Selector 循环执行。

@@ -1122,3 +1122,45 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 | `mypy app` | Success（108 source files） |
 
 返工未执行项：未启动任何容器（沿用“未经确认不启动 Compose”约束）；Compose 仅做静态渲染；两个迁移 DDL 测试仍受沙箱 `DROP DATABASE` 卡 `ProcSignalBarrier` 限制。
+
+## 22. OPS-004 任务状态机、并发控制与业务状态一致性加固（2026-12-18）
+
+### 22.1 实现摘要
+
+1. **PostgreSQL 执行互斥与 fencing**：新增任务级 session advisory lock（图执行全程持有，连接断开自动释放）；`tasks` 增加 `lease_owner/lease_token/lease_expires_at`，原子抢占 + TTL/3 心跳续租；Task/Request/Execution/Event 写入统一校验 `lease_token`，旧 Worker 抛 `LeaseLost` 且零写入；Redis 任务锁从正确性路径移除（故障不再放行）。
+2. **持久 action/version 与 clarify token**：`tasks.action`/`action_version` 持久化下一次动作；队列消息只携带 `task_id` + `action_version`；clarify 中断发放一次性 `resume_token`，API 原子接受一次，重复/迟到 409；审批决定/超时与 `approval_resume` 动作同事务登记，仍由 DB 提供权威决定（OPS-001 语义不变）。
+3. **恢复与 checkpoint 对账**：接管前先取 advisory lock、读 checkpoint snapshot；图已完成但任务未投影时直接幂等投影，不重复执行；beat 新增 `recover_stale_tasks` 轻量扫描 queued 未投递与 running 过期租约。
+4. **配额串行化**：MCP resource handler 先锁 `resource_quotas` 行，再实时统计、判定、选资源（请求→配额→资源锁顺序），避免并发超卖与部分分配。
+5. **状态一致性**：新增 `ExecutionStatus.UNKNOWN`；传输中断/超时写 unknown + 任务 `EXECUTION_UNKNOWN`，不把可能已提交的副作用误写 failed；任务终态与申请/执行台账同事务收尾，区分成功/失败/不确定/未执行。
+6. **迁移**：`f7c2a9e4b1d8` 增加租约/动作字段与 `executions.lease_token`，更新 execution 状态约束（含 unknown），回填历史 queued/running 为 `action='run', action_version=1`；downgrade 遇到 unknown 数据中止。
+
+### 22.2 修改文件
+
+| 类型 | 文件 |
+|---|---|
+| 新增 | `app/services/lease_service.py`、`migrations/versions/f7c2a9e4b1d8_task_lease_and_actions.py`、`tests/integration/test_task_consistency.py`、`tests/unit/test_migration_task_lease.py` |
+| 修改 | `app/agent/{runner.py,nodes/execution.py,graph.py}`、`app/services/{task_service.py,workflow_service.py,task_dispatch.py}`、`app/worker/{tasks.py,celery_app.py}`、`app/api/v1/{tasks.py,approvals.py}`、`app/schemas/workflow.py`、`app/db/models/{workflow.py,enums.py}`、`app/core/config.py`、`scripts/expire_approvals.py`、测试与文档 |
+| 未修改 | OPS-001 审批授权语义、OPS-002/003 基础设施与 REST 授权规则、MCP 身份验证/工具授权、Agent 节点业务逻辑（仅执行台账 fence 与 unknown 收尾） |
+
+### 22.3 实际测试结果（2026-12-18）
+
+测试环境：临时 PostgreSQL 18（`127.0.0.1:15432`，scram-sha-256 强密码，自动执行 alembic head 含新迁移）+ 本机 Redis 7.2.5 临时 ACL 用户；仅使用 `opspilot_test` 库与 `opspilot-test:*` 前缀，测试后清理。
+
+| 命令/范围 | 结果 |
+|---|---|
+| `pytest tests/unit -q` | **419 passed** |
+| `pytest tests/integration -q`（排除两个迁移 DDL 文件） | **220 passed** |
+| 新增 `tests/integration/test_task_consistency.py` | 9 passed（租约接管/fencing、advisory lock、双 Worker 并发、action 版本、checkpoint 投影、恢复扫描、unknown、配额并发） |
+| 新增 `tests/unit/test_migration_task_lease.py` | 6 passed（迁移链、加列、约束、unknown 中止、回填） |
+| `ruff check app tests scripts migrations` | All checks passed |
+| `mypy app` | Success（109 source files） |
+
+未执行项：两个迁移 DDL 测试（`test_data_integrity.py::test_migration_roundtrip_adds_member_index`、`test_migration_business_unique.py`）仍因沙箱内 `DROP DATABASE` 卡 `ProcSignalBarrier` 未运行；未启动任何容器。
+
+### 22.4 风险与边界
+
+1. 租约依赖数据库时钟与应用时钟一致；偏差超过 TTL 时可能导致误接管（默认 60s）。
+2. advisory lock 为 session 级：连接异常残留由 PostgreSQL 在断开时释放；长连接泄漏会推迟释放。
+3. `UNKNOWN` 执行记录需要人工核对；迁移 downgrade 会因 unknown 数据中止，避免静默改写。
+4. 恢复扫描只处理 queued/running；waiting_approval/waiting_input 依赖审批/澄清动作显式唤醒。
+5. 未实现完整 Outbox：消息丢失由“状态 + 版本 + 恢复扫描”补偿，极端场景可能延迟恢复，但不破坏状态一致性。

@@ -14,7 +14,7 @@ from app.core import clock
 from app.db.models.enums import ProjectEnv, RequestType, ResourceStatus, ResourceType, UserRole
 from app.db.models.resources import Resource
 from app.db.repositories.projects import ProjectRepository
-from app.db.repositories.resources import ResourceRepository
+from app.db.repositories.resources import QuotaRepository, ResourceRepository
 from app.mcp.schemas import (
     CheckQuotaInput,
     CreateResourceRequestInput,
@@ -181,6 +181,13 @@ async def _create_resource_request(
         )
 
     resource_type = ResourceType(params.resource_type)
+    # 配额行锁：保证"统计 → 判定 → 选资源"在同一事务内串行，避免并发超卖。
+    # 锁顺序：已审批申请单（前面已校验）→ 配额行 → 资源行。
+    quota = await QuotaRepository(ctx.session).get_for_update(
+        params.project_id, resource_type
+    )
+    if quota is None:
+        raise ToolFailure("NOT_FOUND", f"项目 {project.code} 未配置 {params.resource_type} 配额")
     usage = _usage_of(await list_quota_usage(ctx.session, params.project_id), resource_type)
     if usage is None:
         raise ToolFailure("NOT_FOUND", f"项目 {project.code} 未配置 {params.resource_type} 配额")

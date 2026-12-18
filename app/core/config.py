@@ -423,6 +423,8 @@ class Settings(BaseSettings):
     approval_scan_seconds: int = Field(default=300, ge=30, le=3600)
     # 任务级分布式锁 / 幂等键 / 只读缓存
     task_lock_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    # 任务执行租约：租约到期后允许其他 Worker 接管；心跳按 TTL/3 续租
+    task_lease_ttl_seconds: int = Field(default=60, ge=30, le=3600)
     idempotency_ttl_seconds: int = Field(default=86400, ge=60)
     member_cache_ttl_seconds: int = Field(default=30, ge=0)
     project_cache_ttl_seconds: int = Field(default=60, ge=0)

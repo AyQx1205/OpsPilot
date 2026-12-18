@@ -77,20 +77,21 @@ def test_inline_trigger_schedules_background_task() -> None:
 
     background = BackgroundTasks()
     settings = settings_with(task_trigger=TaskTrigger.INLINE)
-    assert enqueue_run("task-1", settings, background) == "inline"
+    assert enqueue_run("task-1", 1, settings, background) == "inline"
     assert len(background.tasks) == 1
+    assert background.tasks[0].args[:2] == ("task-1", 1)
 
 
-def test_celery_trigger_delivers_wakeup_signal_without_decision(
+def test_celery_trigger_delivers_action_version_without_decision(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """审批恢复消息只携带固定唤醒信号，不得出现任何审批内容。"""
-    calls: list[tuple[str, dict[str, Any] | None]] = []
+    """队列消息只携带 task_id + action_version，不携带任何审批内容。"""
+    calls: list[tuple[str, int]] = []
 
     class FakeTask:
         @staticmethod
-        def delay(task_id: str, resume_value: dict[str, Any] | None = None) -> None:
-            calls.append((task_id, resume_value))
+        def delay(task_id: str, action_version: int) -> None:
+            calls.append((task_id, action_version))
 
     monkeypatch.setitem(
         sys.modules, "app.worker.tasks", types.SimpleNamespace(run_workflow=FakeTask)
@@ -99,30 +100,27 @@ def test_celery_trigger_delivers_wakeup_signal_without_decision(
 
     background = BackgroundTasks()
     settings = settings_with(task_trigger=TaskTrigger.CELERY)
-    assert enqueue_resume("task-2", settings, background) == "celery"
-    assert enqueue_run("task-3", settings, background) == "celery"
+    assert enqueue_resume("task-2", 7, settings, background) == "celery"
+    assert enqueue_run("task-3", 1, settings, background) == "celery"
     assert calls == [
-        ("task-2", {"approval_resume": True}),
-        ("task-3", None),
+        ("task-2", 7),
+        ("task-3", 1),
     ]
-    resume_value = calls[0][1] or {}
-    assert set(resume_value) == {"approval_resume"}
-    assert resume_value["approval_resume"] is True
-    assert not {"decision", "approver_id", "comment", "decided_at"} & set(resume_value)
     assert len(background.tasks) == 0
 
 
 def test_inline_trigger_schedules_wakeup_without_decision() -> None:
-    """inline 触发同样只传任务号与配置，不传任何审批决定。"""
+    """inline 触发同样只传任务号、动作版本与配置，不传任何审批决定。"""
     from app.services.task_dispatch import enqueue_resume
 
     background = BackgroundTasks()
     settings = settings_with(task_trigger=TaskTrigger.INLINE)
-    assert enqueue_resume("task-5", settings, background) == "inline"
+    assert enqueue_resume("task-5", 3, settings, background) == "inline"
     assert len(background.tasks) == 1
     scheduled = background.tasks[0]
     assert scheduled.args[0] == "task-5"
-    assert scheduled.args[1] is settings
+    assert scheduled.args[1] == 3
+    assert scheduled.args[2] is settings
     assert "decision" not in "".join(str(arg) for arg in scheduled.args)
 
 
@@ -138,7 +136,9 @@ def test_broker_unavailable_raises_503(monkeypatch: pytest.MonkeyPatch) -> None:
     from app.services.task_dispatch import enqueue_run
 
     with pytest.raises(ServiceUnavailableError) as excinfo:
-        enqueue_run("task-4", settings_with(task_trigger=TaskTrigger.CELERY), BackgroundTasks())
+        enqueue_run(
+            "task-4", 1, settings_with(task_trigger=TaskTrigger.CELERY), BackgroundTasks()
+        )
     assert excinfo.value.code == "BROKER_UNAVAILABLE"
 
 
@@ -200,9 +200,9 @@ async def test_inline_handlers_skip_failure_on_task_lock(
     monkeypatch.setattr(task_dispatch, "mark_task_failed", fake_mark)
     settings = settings_with()
 
-    await task_dispatch.run_inline("task-lock-1", settings)
-    await task_dispatch.resume_inline("task-lock-2", settings)
-    await task_dispatch.clarify_inline("task-lock-3", {"project_id": 1}, settings)
+    await task_dispatch.run_inline("task-lock-1", 1, settings)
+    await task_dispatch.resume_inline("task-lock-2", 1, settings)
+    await task_dispatch.clarify_inline("task-lock-3", 1, settings)
 
     assert marked == []
 
@@ -224,7 +224,7 @@ async def test_inline_resume_failure_marks_task_failed(
     monkeypatch.setattr(task_dispatch, "run_with_compatible_loop", fake_run)
     monkeypatch.setattr(task_dispatch, "mark_task_failed", fake_mark)
 
-    await task_dispatch.resume_inline("task-fail-1", settings_with())
+    await task_dispatch.resume_inline("task-fail-1", 1, settings_with())
 
     assert len(marked) == 1
     assert marked[0][1] == "task-fail-1"
@@ -251,8 +251,8 @@ async def test_inline_handlers_skip_ignorable_deliveries(
     monkeypatch.setattr(task_dispatch, "mark_task_failed", fake_mark)
     settings = settings_with()
 
-    await task_dispatch.run_inline("task-skip-1", settings)
-    await task_dispatch.resume_inline("task-skip-2", settings)
-    await task_dispatch.clarify_inline("task-skip-3", {"project_id": 1}, settings)
+    await task_dispatch.run_inline("task-skip-1", 1, settings)
+    await task_dispatch.resume_inline("task-skip-2", 1, settings)
+    await task_dispatch.clarify_inline("task-skip-3", 1, settings)
 
     assert marked == []

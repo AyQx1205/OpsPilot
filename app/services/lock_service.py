@@ -3,8 +3,10 @@
 语义：
 1. `set_nx` + 唯一 token 抢锁，TTL 到期自动释放，避免死锁；
 2. 释放时用 Lua 比较 token，只删除自己持有的锁；
-3. Redis 不可用时 `optional_task_lock` 降级为"无锁放行"并告警——
-   任务的防重仍有 `tasks.status` 状态机、`executions` 唯一键与 MCP 幂等键兜底。
+3. Redis 不可用时 `optional_task_lock` 降级为"无锁放行"并告警。
+
+注意：OPS-004 起任务执行互斥改由 PostgreSQL advisory lock + 租约保证，
+本模块的 Redis 锁不再参与任务正确性判定（仅保留通用能力与回归用例）。
 """
 
 from __future__ import annotations

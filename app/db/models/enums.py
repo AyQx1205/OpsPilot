@@ -101,6 +101,8 @@ class ExecutionStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     SKIPPED = "skipped"
+    # 传输/超时等结果不确定：可能已产生副作用，不能当作 failed，也不能当作 succeeded
+    UNKNOWN = "unknown"
 
 
 class ActorType(StrEnum):

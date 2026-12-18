@@ -49,6 +49,8 @@ class ClarifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     values: dict[str, Any] = Field(min_length=1, description="补充的参数，如 {\"target_user\": \"carol\"}")
+    # 与 /tasks/{id} 返回的 pending.resume_token 对应，一次性使用
+    resume_token: str = Field(min_length=8, max_length=64, description="澄清恢复令牌")
 
 
 class OpRequestRead(BaseModel):

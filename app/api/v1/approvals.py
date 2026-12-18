@@ -101,7 +101,7 @@ async def _decide(
     task_id = result["task_id"]
     try:
         # 只发唤醒信号：worker 从数据库读取已经落库的审批决定
-        enqueue_resume(str(task_id), settings, background)
+        enqueue_resume(str(task_id), int(result.get("action_version") or 0), settings, background)
     except ServiceUnavailableError:
         # 审批已落库但恢复未投递：任务落为 failed，避免停在 waiting_approval 且无法重试
         await mark_task_failed(

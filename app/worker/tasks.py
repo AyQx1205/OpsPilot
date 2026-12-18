@@ -1,19 +1,25 @@
-"""Celery 任务：工作流执行/恢复、审批超时扫描。
+"""Celery 任务：工作流执行/恢复、审批超时扫描、过期任务恢复扫描。
 
-任务的防重不依赖 Celery：`task_id` 是图的主键，重复投递会在 `run_task` 的
-状态机校验与 `executions.idempotency_key` 上被拦住，`acks_late` 只是提高投递可靠性。
+消息只携带 `task_id` 与 `action_version`；动作由数据库中的 `tasks.action` 决定。
+执行互斥、租约与 fencing 见 `app/services/lease_service.py`，worker 本身不做正确性假设。
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timedelta
 from typing import Any
 
-from app.agent.runner import APPROVAL_RESUME_SIGNAL, SkippableDelivery, run_task
+from sqlalchemy import or_, select
+
+from app.agent.runner import SkippableDelivery, run_task
+from app.core import clock
 from app.core.config import Settings, get_settings
 from app.core.errors import ConflictError
 from app.core.logging import configure_logging
+from app.db.models.enums import TaskStatus
+from app.db.models.workflow import Task
 from app.db.session import Database
 from app.services import workflow_service as wf
 from app.services.task_dispatch import mark_task_failed
@@ -22,6 +28,9 @@ from app.worker.celery_app import celery_app
 logger = logging.getLogger(__name__)
 
 _configured = False
+
+# 恢复扫描：queued 超过该时长仍未投递成功、running 租约已过期
+QUEUED_STALE_AFTER_SECONDS = 30
 
 
 def _settings() -> Settings:
@@ -33,9 +42,11 @@ def _settings() -> Settings:
     return resolved
 
 
-def _is_task_locked(exc: BaseException) -> bool:
-    """锁冲突说明任务已被其他执行者持有，不能据此判终态。"""
-    return isinstance(exc, ConflictError) and exc.code == "TASK_LOCKED"
+def _is_skippable(exc: BaseException) -> bool:
+    """锁/租约冲突说明任务已有执行者，不能据此判终态。"""
+    if isinstance(exc, SkippableDelivery):
+        return True
+    return isinstance(exc, ConflictError) and exc.code in {"TASK_LOCKED", "TASK_LEASE_HELD"}
 
 
 def _skipped_summary(task_id: str, reason: str) -> dict[str, Any]:
@@ -57,34 +68,39 @@ def _skipped_summary(task_id: str, reason: str) -> dict[str, Any]:
     max_retries=0,
 )
 def run_workflow(
-    self: Any, task_id: str, resume_value: dict[str, Any] | None = None
+    self: Any, task_id: str, action_version: int | None = None
 ) -> dict[str, Any]:
     """执行或恢复一次任务工作流；异常时兜底落 failed，避免任务永久停留。"""
     settings = _settings()
     try:
-        result = asyncio.run(run_task(task_id, resume_value, settings=settings))
+        result = asyncio.run(
+            run_task(task_id, action_version=action_version, settings=settings)
+        )
     except SkippableDelivery as exc:
-        # 重复/迟到/伪造/尚未落库的投递：只告警并确认消息，绝不把等待中的任务判失败
+        # 重复/迟到/版本过期/租约冲突：只告警并确认消息，绝不改变任务状态
         logger.warning(
             "worker.run_skipped",
             extra={"event": "task", "task_id": task_id, "error_code": exc.code},
         )
         return _skipped_summary(task_id, exc.code)
     except Exception as exc:
-        if _is_task_locked(exc):
+        if _is_skippable(exc):
+            reason = getattr(exc, "code", "TASK_LOCKED")
             logger.warning(
-                "worker.run_locked", extra={"event": "task", "task_id": task_id}
+                "worker.run_locked",
+                extra={"event": "task", "task_id": task_id, "error_code": reason},
             )
-            return _skipped_summary(task_id, "TASK_LOCKED")
+            return _skipped_summary(task_id, reason)
         logger.exception("worker.run_failed", extra={"event": "task", "task_id": task_id})
-        resume = resume_value is not None
+        # 注意：已持有租约的 Worker 在 runner 内做过 fenced 失败收尾；
+        # 这里的兜底只对"尚未被认领"的任务生效（终态短路）。
         try:
             asyncio.run(
                 mark_task_failed(
                     settings,
                     task_id,
-                    "RESUME_ERROR" if resume else "WORKFLOW_ERROR",
-                    "工作流恢复失败" if resume else "工作流执行异常",
+                    "RESUME_ERROR" if action_version is not None else "WORKFLOW_ERROR",
+                    "工作流恢复失败" if action_version is not None else "工作流执行异常",
                 )
             )
         except Exception:
@@ -109,8 +125,8 @@ def expire_approvals() -> dict[str, Any]:
     settings = _settings()
     expired = asyncio.run(_expire(settings))
     for item in expired:
-        # 超时结果已经在 `expire_approvals` 里落库，这里只发唤醒信号
-        run_workflow.delay(str(item["task_id"]), dict(APPROVAL_RESUME_SIGNAL))
+        # 超时结果与 approval_resume 动作已在同一事务落库，这里只带版本号唤醒
+        run_workflow.delay(str(item["task_id"]), int(item.get("action_version") or 0))
     logger.info(
         "worker.expire_approvals",
         extra={"event": "approval", "status": len(expired)},
@@ -118,10 +134,56 @@ def expire_approvals() -> dict[str, Any]:
     return {"expired": len(expired), "tasks": [str(item["task_id"]) for item in expired]}
 
 
+@celery_app.task(name="app.worker.tasks.recover_stale_tasks")
+def recover_stale_tasks() -> dict[str, Any]:
+    """轻量恢复扫描：未投递成功的 queued 与租约过期的 running。"""
+    settings = _settings()
+    tasks = asyncio.run(_stale_tasks(settings))
+    for task_id, action, version in tasks:
+        # 扫描本身不加锁；真正的互斥仍由 advisory lock + 租约保证
+        run_workflow.delay(task_id, version)
+        logger.warning(
+            "worker.recover_dispatched",
+            extra={"event": "task", "task_id": task_id, "code": action},
+        )
+    return {"recovered": len(tasks), "tasks": [item[0] for item in tasks]}
+
+
 async def _expire(settings: Settings) -> list[dict[str, Any]]:
     database = Database(settings)
     try:
         async with database.session() as session:
             return await wf.expire_approvals(session, now=wf.business_now(settings))
+    finally:
+        await database.dispose()
+
+
+async def _stale_tasks(settings: Settings) -> list[tuple[str, str, int]]:
+    database = Database(settings)
+    now = clock.now()
+    try:
+        async with database.session() as session:
+            dispatch_cutoff = now - timedelta(seconds=QUEUED_STALE_AFTER_SECONDS)
+            rows = (
+                await session.scalars(
+                    select(Task)
+                    .where(
+                        or_(
+                            (Task.status == TaskStatus.QUEUED)
+                            & (Task.updated_at < dispatch_cutoff),
+                            (Task.status == TaskStatus.RUNNING)
+                            & (Task.lease_expires_at.is_not(None))
+                            & (Task.lease_expires_at < now),
+                        )
+                    )
+                    .order_by(Task.updated_at)
+                    .limit(50)
+                )
+            ).all()
+            return [
+                (str(task.id), task.action, int(task.action_version))
+                for task in rows
+                if task.action != "idle"
+            ]
     finally:
         await database.dispose()

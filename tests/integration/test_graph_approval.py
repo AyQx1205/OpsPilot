@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 import asyncpg
 import pytest
 
-from app.agent.runner import APPROVAL_RESUME_SIGNAL, pending_interrupt, run_task
+from app.agent.runner import pending_interrupt, run_task
 from app.core import clock
 from app.core.clock import FrozenClock
 from app.core.errors import ConflictError
@@ -124,11 +124,6 @@ async def decide(
         await database.dispose()
 
 
-def wake_signal() -> dict[str, Any]:
-    """恢复消息只表示"决定已落库，请恢复"。"""
-    return dict(APPROVAL_RESUME_SIGNAL)
-
-
 async def test_resource_request_requires_approval_then_executes(
     env: Any, settings: Any, db_dsn: str, mcp_caller: Any
 ) -> None:
@@ -161,7 +156,7 @@ async def test_resource_request_requires_approval_then_executes(
 
         await decide(settings, task_id, approver_id=ALICE, comment="同意")
         second = await run_task(
-            task_id, wake_signal(), settings=settings, tool_client=caller
+            task_id, settings=settings, tool_client=caller
         )
         assert second["status"] == "succeeded"
         assert second["verified"] is True
@@ -225,14 +220,14 @@ async def test_resume_twice_executes_only_once(
         await run_task(task_id, settings=settings, tool_client=caller)
         await decide(settings, task_id, approver_id=ALICE, comment="同意")
         first = await run_task(
-            task_id, wake_signal(), settings=settings, tool_client=caller
+            task_id, settings=settings, tool_client=caller
         )
         assert first["status"] == "succeeded"
 
         # 重复恢复：任务已终态，信号被安全忽略，不产生第二次执行
         with pytest.raises(ConflictError):
             await run_task(
-                task_id, wake_signal(), settings=settings, tool_client=caller
+                task_id, settings=settings, tool_client=caller
             )
         assert await fetchval(db_dsn, "select count(*) from executions") == 1
         assert await fetchval(
@@ -287,7 +282,7 @@ async def test_rejected_approval_stops_execution(
 
         await decide(settings, task_id, decision="rejected", approver_id=BOB, comment="不允许")
         second = await run_task(
-            task_id, wake_signal(), settings=settings, tool_client=caller
+            task_id, settings=settings, tool_client=caller
         )
 
     assert second["status"] == "failed"
@@ -325,7 +320,7 @@ async def test_permission_request_executes_after_approval(
 
         await decide(settings, task_id, approver_id=BOB, comment="同意")
         second = await run_task(
-            task_id, wake_signal(), settings=settings, tool_client=caller
+            task_id, settings=settings, tool_client=caller
         )
 
     assert second["status"] == "succeeded"
@@ -365,7 +360,7 @@ async def test_staging_deploy_executes_inside_window(
 
         await decide(settings, task_id, approver_id=ALICE, comment="同意")
         second = await run_task(
-            task_id, wake_signal(), settings=settings, tool_client=caller
+            task_id, settings=settings, tool_client=caller
         )
 
     assert second["status"] == "succeeded"
@@ -416,7 +411,7 @@ async def test_expired_approval_ends_as_timeout(
         )
 
         second = await run_task(
-            task_id, wake_signal(), settings=settings, tool_client=caller
+            task_id, settings=settings, tool_client=caller
         )
 
     assert second["status"] == "failed"

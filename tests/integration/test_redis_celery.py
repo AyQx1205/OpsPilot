@@ -131,24 +131,33 @@ def seeded(settings: Any, clean_db: None) -> Any:
         clock.set_default_clock(previous)
 
 
-async def test_task_lock_blocks_concurrent_run(seeded: Any, settings: Any, db_dsn: str) -> None:
+async def test_pg_advisory_lock_blocks_concurrent_run(
+    seeded: Any, settings: Any, db_dsn: str
+) -> None:
+    """执行互斥已从 Redis 迁移到 PostgreSQL advisory lock（Redis 不可用也不放行）。"""
+    from app.db.session import Database
+    from app.services.lease_service import task_advisory_lock
+
     task_id = await create_task(settings)
-    redis = RedisClient(settings)
-    key = redis.key(f"lock:task:{task_id}")
+    database = Database(settings)
+    holder = Database(settings)
     try:
-        assert await redis.set_nx(key, "another-worker", ttl_seconds=60) is True
-        with pytest.raises(ConflictError) as excinfo:
-            await run_task(task_id, settings=settings)
-        assert excinfo.value.code == "TASK_LOCKED"
-        assert excinfo.value.http_status == 409
-        # 锁被占用时不得改动任务状态
-        assert (
-            await fetchval(db_dsn, "select status from tasks where id = $1", uuid.UUID(task_id))
-            == "queued"
-        )
-        await redis.delete(key)
+        async with task_advisory_lock(holder, uuid.UUID(task_id)) as acquired:
+            assert acquired is True
+            with pytest.raises(ConflictError) as excinfo:
+                await run_task(task_id, settings=settings)
+            assert excinfo.value.code == "TASK_LOCKED"
+            assert excinfo.value.http_status == 409
+            # 锁被占用时不得改动任务状态
+            assert (
+                await fetchval(
+                    db_dsn, "select status from tasks where id = $1", uuid.UUID(task_id)
+                )
+                == "queued"
+            )
     finally:
-        await redis.close()
+        await holder.dispose()
+        await database.dispose()
 
 
 async def test_celery_eager_runs_workflow_to_approval(
@@ -366,7 +375,7 @@ async def test_client_request_id_uses_redis_and_db(
         async with database.session() as session:
             existing = await TaskRepository(session).get_by_client_request_id("cid-integration-1")
             assert existing is not None and str(existing.id) == created_id
-        assert enqueue_run(created_id, settings, BackgroundTasks()) == "inline"
+        assert enqueue_run(created_id, 1, settings, BackgroundTasks()) == "inline"
     finally:
         await redis.close()
         await database.dispose()

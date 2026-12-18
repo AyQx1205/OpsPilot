@@ -49,6 +49,7 @@ from app.schemas.workflow import (
 )
 from app.services import idempotency_service
 from app.services.authorization_service import AuthorizationService
+from app.services.lease_service import consume_clarify_token
 from app.services.task_dispatch import enqueue_clarify, enqueue_run, mark_task_failed
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,8 @@ async def create_task(
         project_id=payload.project_id,
         input_text=payload.input_text,
         status=TaskStatus.QUEUED,
+        action="run",
+        action_version=1,
     )
     session.add(task)
     try:
@@ -157,7 +160,7 @@ async def create_task(
         )
 
     try:
-        trigger = enqueue_run(str(task.id), settings, background)
+        trigger = enqueue_run(str(task.id), 1, settings, background)
     except ServiceUnavailableError:
         # 投递失败时把任务落为 failed，避免"接口 503 但任务永远 queued"
         await mark_task_failed(
@@ -208,13 +211,28 @@ async def clarify_task(
             code="TASK_NOT_RESUMABLE",
             details={"status": task.status.value},
         )
+    # 一次性 clarify token：上一轮的迟到补充不能污染下一轮
+    version = await consume_clarify_token(
+        session,
+        task_id=task.id,
+        resume_token=payload.resume_token,
+        values=payload.values,
+    )
+    if version == 0:
+        raise ConflictError(
+            "补充参数已被处理或恢复令牌无效",
+            code="CLARIFY_TOKEN_INVALID",
+            details={"task_id": str(task.id)},
+        )
+    await session.commit()
     try:
-        enqueue_clarify(str(task.id), payload.values, settings, background)
+        enqueue_clarify(str(task.id), version, settings, background)
     except ServiceUnavailableError:
         await mark_task_failed(
             settings, str(task.id), "BROKER_UNAVAILABLE", "补充参数未投递到 worker"
         )
         raise
+    await session.refresh(task)
     return TaskRead.model_validate(task)
 
 
