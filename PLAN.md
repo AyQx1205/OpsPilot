@@ -1099,3 +1099,26 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 3. JWT 仅做资源服务器校验，不实现登录/注册/密码/用户中心/自建 IdP；不校验 token 的 scope/permission 声明（授权仍由本地项目成员关系决定）。
 4. IdP 不可用时，缓存中仍有未过期 key 的情况下会继续验签（可用性优先）；TTL 过期且刷新失败则 503。
 5. 迁移 downgrade 会删除 `external_subject` 列与唯一索引，已绑定的 IdP 映射会丢失，回滚前需备份。
+
+### 21.5 OPS-003-R1 返工记录（2026-12-18）
+
+审查反馈的修复：
+
+1. **OIDC 传输安全**：`APP_ENV=docker` + `oidc_jwt` 时 `OIDC_ISSUER`/`OIDC_JWKS_URL` 必须是规范 HTTPS URL（拒绝 HTTP、用户信息、片段与 Issuer 查询串）；local/test 允许显式 HTTP。JWKS 拉取使用 httpx 默认证书校验且 `follow_redirects=False`。
+2. **nbf 改为可选**：`_REQUIRED_CLAIMS` 移除 `nbf`；缺失 nbf 的标准 access token 正常验签；存在时必须是整数（拒绝字符串/浮点/列表/未来时间）。同步更新单测/集成测试与 README、安全边界文档。
+3. **修复 dev overlay**：`docker-compose.dev.yml` 为 `migrate/mcp-server/api/worker/beat` 显式设置 `APP_ENV=local` 与 `AUTH_MODE=dev_header`；默认 Compose 用 `${AUTH_MODE:-oidc_jwt}` 保持生产限制。Compose 测试把 base 与 dev 渲染出的认证环境交给真实 `Settings` 校验，并验证 base 在 `dev_header`/HTTP OIDC 下会被拒绝。
+4. **JWKS 过期语义**：缓存未过期时 IdP 不可用继续使用缓存 key（不触发刷新）；TTL 已过期且刷新失败抛 `AuthUnavailable`（API 503），不再使用过期公钥。新增 TTL 过期失败单测并更新原有缓存可用性测试。
+5. **工程边界**：新增中性模块 `app/core/roles.py`（`ROLE_RANK`/`role_at_least`），MCP guard 改为引入；对象详情改为仓储 scoped query（`TaskRepository.get_owned`、`OpRequestRepository.get_visible_to`、`ApprovalRepository.get_visible_to`，SQL EXISTS 成员关系），不再全局加载后 Python 比较；`pyproject.toml` 显式声明 `httpx`。
+
+返工测试结果（真实执行）：
+
+| 命令/范围 | 结果 |
+|---|---|
+| `pytest tests/unit -q` | **413 passed** |
+| `pytest tests/integration -q`（排除两个迁移 DDL 文件） | **211 passed** |
+| `pytest tests/unit tests/integration ...`（合并） | **624 passed** |
+| `pytest tests/integration/test_compose_env.py -q` | **13 passed**（新增 3 项认证环境校验） |
+| `ruff check app tests scripts migrations` | All checks passed |
+| `mypy app` | Success（108 source files） |
+
+返工未执行项：未启动任何容器（沿用“未经确认不启动 Compose”约束）；Compose 仅做静态渲染；两个迁移 DDL 测试仍受沙箱 `DROP DATABASE` 卡 `ProcSignalBarrier` 限制。

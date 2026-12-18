@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ForbiddenError, NotFoundError
+from app.core.roles import ROLE_RANK
 from app.db.models.enums import UserRole
 from app.db.models.projects import ProjectMember
 from app.db.models.users import User
@@ -28,7 +29,6 @@ from app.db.repositories.workflow import (
     OpRequestRepository,
     TaskRepository,
 )
-from app.mcp.server.guard import ROLE_RANK
 
 
 class AuthorizationService:
@@ -100,25 +100,26 @@ class AuthorizationService:
 
     async def require_task_owner(self, user_id: int, task_id: uuid.UUID) -> Task:
         """任务及其子资源仅 owner 可见；不存在与无权访问同为 404。"""
-        task = await TaskRepository(self._session).get(task_id)
-        if task is None or task.user_id != user_id:
+        task = await TaskRepository(self._session).get_owned(task_id, user_id)
+        if task is None:
             raise NotFoundError(f"任务 {task_id} 不存在")
         return task
 
     async def require_request_member(self, user_id: int, request_id: int) -> OpRequest:
         """申请单按项目成员可见；非成员与不存在同为 404。"""
-        request = await OpRequestRepository(self._session).get(request_id)
-        if request is None or await self.role_of(user_id, request.project_id) is None:
+        request = await OpRequestRepository(self._session).get_visible_to(
+            request_id, user_id
+        )
+        if request is None:
             raise NotFoundError(f"申请单 {request_id} 不存在")
         return request
 
     async def require_approval_member(self, user_id: int, approval_id: int) -> Approval:
         """审批单按所属申请的项目成员可见；非成员与不存在同为 404。"""
-        approval = await ApprovalRepository(self._session).get(approval_id)
+        approval = await ApprovalRepository(self._session).get_visible_to(
+            approval_id, user_id
+        )
         if approval is None:
-            raise NotFoundError(f"审批单 {approval_id} 不存在")
-        request = await OpRequestRepository(self._session).get(approval.request_id)
-        if request is None or await self.role_of(user_id, request.project_id) is None:
             raise NotFoundError(f"审批单 {approval_id} 不存在")
         return approval
 

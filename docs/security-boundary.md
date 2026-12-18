@@ -38,8 +38,9 @@ Authorization: Bearer <JWT>（AUTH_MODE=oidc_jwt，验签后取 sub）
 | 控制 | 实现 | 边界 |
 |---|---|---|
 | 认证模式 | `AUTH_MODE` 必填，`oidc_jwt` / `dev_header` 互斥、互不回退；docker 禁止 `dev_header` | 缺失或非法模式启动失败，不静默降级 |
-| JWT 校验 | PyJWT + 非对称算法白名单；强制 `kid`、签名、`iss`、`aud`、`exp`、`nbf`、`sub` | 无效令牌 401；不解析未验签 claims |
-| JWKS 缓存 | TTL 缓存、未知 `kid` 单次强制刷新、刷新冷却；支持 key rotation | IdP 不可用且无可用 key → 503 `AUTH_UNAVAILABLE`；`jku`/`x5u` 一律忽略 |
+| JWT 校验 | PyJWT + 非对称算法白名单；强制 `kid`、签名、`iss`、`aud`、`exp`、`sub`；`nbf` 可选，存在时必须是整数并校验 | 无效令牌 401；不解析未验签 claims |
+| OIDC 传输安全 | docker/生产强制 HTTPS 的 `OIDC_ISSUER`/`OIDC_JWKS_URL`；local/test 可显式 HTTP；httpx 默认证书校验且不跟随重定向 | HTTP 生产配置启动即拒绝 |
+| JWKS 缓存 | TTL 缓存、未知 `kid` 单次强制刷新、刷新冷却；支持 key rotation | 缓存未过期时 IdP 不可用可用缓存 key；TTL 过期且刷新失败 → 503，不使用过期公钥；`jku`/`x5u` 一律忽略 |
 | 主体映射 | JWT `sub` → `users.external_subject`（可空、唯一） | 只映射活跃本地用户；不按 username/email 回退、不自动建用户 |
 | 项目授权 | `AuthorizationService` 统一成员关系/角色/对象归属/可见项目集合；SQL `IN` 收窄 | 对象详情不存在与无权访问同为 404 |
 | 任务边界 | 任务及其申请/执行子资源仅 owner | 同项目成员也不可见 |

@@ -510,6 +510,59 @@ def test_oidc_algorithm_list_is_normalized() -> None:
     assert settings.oidc_algorithm_list == ["RS256", "ES256"]
 
 
+def test_docker_requires_https_oidc_endpoints() -> None:
+    """生产（docker）必须使用 HTTPS 的 Issuer 与 JWKS，HTTP 直接拒绝。"""
+    with pytest.raises(ValidationError, match="OIDC_JWKS_URL"):
+        build_settings(
+            app_env="docker",
+            auth_mode="oidc_jwt",
+            **{**OIDC_ENV, "oidc_jwks_url": "http://idp.example.com/jwks.json"},
+        )
+    with pytest.raises(ValidationError, match="OIDC_ISSUER"):
+        build_settings(
+            app_env="docker",
+            auth_mode="oidc_jwt",
+            **{**OIDC_ENV, "oidc_issuer": "http://idp.example.com/"},
+        )
+
+    settings = build_settings(app_env="docker", auth_mode="oidc_jwt", **OIDC_ENV)
+    assert settings.uses_oidc is True
+
+
+def test_non_docker_allows_explicit_http_oidc_endpoints() -> None:
+    """local/test 允许显式使用 HTTP（本地 IdP / 测试桩）。"""
+    http_env = {
+        "oidc_issuer": "http://127.0.0.1:9000/",
+        "oidc_audience": "opspilot-api",
+        "oidc_jwks_url": "http://127.0.0.1:9000/jwks.json",
+    }
+    for app_env in ("local", "test"):
+        settings = build_settings(app_env=app_env, auth_mode="oidc_jwt", **http_env)
+        assert settings.oidc_jwks_url == http_env["oidc_jwks_url"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("oidc_issuer", "idp.example.com/", "OIDC_ISSUER"),
+        ("oidc_issuer", "ftp://idp.example.com/", "OIDC_ISSUER"),
+        ("oidc_issuer", "https://user:pass@idp.example.com/", "OIDC_ISSUER"),
+        ("oidc_issuer", "https://idp.example.com/#frag", "OIDC_ISSUER"),
+        ("oidc_issuer", "https://idp.example.com/?a=1", "OIDC_ISSUER"),
+        ("oidc_jwks_url", "https://idp.example.com/#frag", "OIDC_JWKS_URL"),
+    ],
+)
+def test_oidc_urls_must_be_canonical_absolute_urls(
+    field: str, value: str, match: str
+) -> None:
+    with pytest.raises(ValidationError, match=match):
+        build_settings(
+            app_env="test",
+            auth_mode="oidc_jwt",
+            **{**OIDC_ENV, field: value},
+        )
+
+
 def test_docker_rejects_weak_credentials_like_every_other_env() -> None:
     with pytest.raises(ValidationError, match="ADMIN_TOKEN"):
         build_settings(app_env="docker", admin_token="dev-admin-token", **OIDC_ENV)

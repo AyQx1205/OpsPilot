@@ -174,6 +174,33 @@ def _require_non_empty(name: str, value: str) -> str:
     return value
 
 
+def validate_oidc_url(
+    name: str, value: str, *, require_https: bool, allow_query: bool = False
+) -> str:
+    """校验 OIDC Issuer / JWKS URL 是规范的绝对 URL。
+
+    生产（docker）强制 HTTPS；local/test 允许显式使用 HTTP。拒绝用户信息、
+    片段与（Issuer 的）查询串，避免歧义 URL 绕过同源判断。
+    """
+    try:
+        parts = urlsplit(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} 不是合法 URL") from exc
+    schemes = {"https"} if require_https else {"https", "http"}
+    if parts.scheme not in schemes:
+        allowed = "HTTPS" if require_https else "HTTPS/HTTP"
+        raise ValueError(f"{name} 必须使用 {allowed}")
+    if not parts.netloc or not parts.hostname:
+        raise ValueError(f"{name} 必须包含主机名")
+    if parts.username or parts.password:
+        raise ValueError(f"{name} 不能包含用户名或密码")
+    if parts.fragment:
+        raise ValueError(f"{name} 不能包含片段（#）")
+    if parts.query and not allow_query:
+        raise ValueError(f"{name} 不能包含查询串")
+    return value
+
+
 def validate_database_url_override(value: str) -> str:
     """校验兼容入口 DATABASE_URL：驱动、必要字段与密码强度。"""
     try:
@@ -472,10 +499,25 @@ class Settings(BaseSettings):
                     _require_non_empty(name, value)
                 except ValueError as exc:
                     errors.append(str(exc))
-            if self.oidc_jwks_url and not self.oidc_jwks_url.startswith(
-                ("https://", "http://")
-            ):
-                errors.append("OIDC_JWKS_URL 必须是 http(s) 地址")
+            # docker/生产强制 HTTPS；local/test 可显式使用 HTTP
+            require_https = self.app_env is AppEnv.DOCKER
+            if self.oidc_issuer:
+                try:
+                    validate_oidc_url(
+                        "OIDC_ISSUER", self.oidc_issuer, require_https=require_https
+                    )
+                except ValueError as exc:
+                    errors.append(str(exc))
+            if self.oidc_jwks_url:
+                try:
+                    validate_oidc_url(
+                        "OIDC_JWKS_URL",
+                        self.oidc_jwks_url,
+                        require_https=require_https,
+                        allow_query=True,
+                    )
+                except ValueError as exc:
+                    errors.append(str(exc))
             algorithms = self.oidc_algorithm_list
             invalid = [alg for alg in algorithms if alg not in ASYMMETRIC_ALGORITHMS]
             if not algorithms:

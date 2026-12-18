@@ -276,6 +276,7 @@ async def test_dev_header_mode_rejects_bearer_only(
         "missing_kid",
         "unknown_kid",
         "missing_subject_claim",
+        "invalid_nbf_type",
     ],
 )
 async def test_invalid_tokens_return_401(
@@ -325,6 +326,8 @@ async def test_invalid_tokens_return_401(
         )
     elif case == "unknown_kid":
         token = _token(signing_key, kid="rotated-unknown")
+    elif case == "invalid_nbf_type":
+        token = _token(signing_key, claims={"nbf": "not-a-number"})
     else:
         token = jwt.encode(
             {"iss": ISSUER, "aud": AUDIENCE, "nbf": 1, "exp": 9999999999},
@@ -337,6 +340,27 @@ async def test_invalid_tokens_return_401(
     assert response.status_code == 401, response.text
     assert response.json()["code"] == "UNAUTHORIZED"
     assert token not in response.text
+
+
+async def test_token_without_nbf_is_accepted(
+    oidc_api: Any, signing_key: rsa.RSAPrivateKey
+) -> None:
+    """标准 access token 可以没有 nbf；缺失时仍应正常验签。"""
+    now = datetime.now(UTC)
+    token = jwt.encode(
+        {
+            "sub": "idp-alice",
+            "iss": ISSUER,
+            "aud": AUDIENCE,
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=5)).timestamp()),
+        },
+        signing_key,
+        algorithm="RS256",
+        headers={"kid": KID},
+    )
+    response = await oidc_api.get("/api/v1/projects", headers=bearer(token))
+    assert response.status_code == 200, response.text
 
 
 async def test_unbound_and_inactive_subject_rejected(

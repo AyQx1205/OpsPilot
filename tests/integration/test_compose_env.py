@@ -21,6 +21,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import (
+    TEST_ADMIN_TOKEN,
+    TEST_MCP_SERVICE_TOKEN,
+    TEST_MCP_USER_TOKEN_SECRET,
+    TEST_POSTGRES_PASSWORD,
+    TEST_REDIS_PASSWORD,
+)
+from pydantic import ValidationError
+
+from app.core.config import AppEnv, AuthMode, Settings
 
 pytestmark = pytest.mark.integration
 
@@ -303,3 +313,66 @@ def test_minio_startup_rejects_missing_short_and_weak_credentials() -> None:
     assert command_text.index("exit 1") < command_text.index("exec minio server")
     # 变量只从环境读取，不写死任何密码（minioadmin 仅作为拒绝模式出现）
     assert '"MINIO_ROOT_PASSWORD": "minioadmin"' not in json.dumps(rendered)
+
+
+# ------------------------------ 认证环境校验 ------------------------------
+
+
+def _settings_from_render(env: dict[str, Any]) -> Settings:
+    """把渲染出的认证相关环境交给真实 Settings 校验。"""
+    return Settings(
+        _env_file=None,
+        app_env=env["APP_ENV"],
+        auth_mode=env.get("AUTH_MODE") or None,
+        oidc_issuer=env.get("OIDC_ISSUER", ""),
+        oidc_audience=env.get("OIDC_AUDIENCE", ""),
+        oidc_jwks_url=env.get("OIDC_JWKS_URL", ""),
+        admin_token=TEST_ADMIN_TOKEN,
+        mcp_service_token=TEST_MCP_SERVICE_TOKEN,
+        mcp_user_token_secret=TEST_MCP_USER_TOKEN_SECRET,
+        postgres_password=TEST_POSTGRES_PASSWORD,
+        redis_password=TEST_REDIS_PASSWORD,
+    )
+
+
+def test_base_compose_auth_env_passes_settings_validation() -> None:
+    """默认 Compose 渲染出的是 docker + oidc_jwt + HTTPS OIDC，配置校验通过。"""
+    env = _rendered()["services"]["api"]["environment"]
+    settings = _settings_from_render(env)
+
+    assert settings.app_env is AppEnv.DOCKER
+    assert settings.auth_mode is AuthMode.OIDC_JWT
+    assert settings.uses_oidc is True
+    assert settings.oidc_jwks_url.startswith("https://")
+
+
+def test_dev_overlay_auth_env_passes_settings_validation() -> None:
+    """按 README 使用 dev overlay 时渲染出 local + dev_header，且不要求 OIDC 参数。"""
+    env = {
+        key: value
+        for key, value in STRONG_ENV.items()
+        if not key.startswith("OIDC_") and key != "AUTH_MODE"
+    }
+    rendered = _rendered(env, files=("docker-compose.yml", DEV_FILE))["services"]["api"][
+        "environment"
+    ]
+    settings = _settings_from_render(rendered)
+
+    assert settings.app_env is AppEnv.LOCAL
+    assert settings.auth_mode is AuthMode.DEV_HEADER
+    assert settings.uses_oidc is False
+
+
+def test_base_compose_rejects_dev_header_and_http_oidc() -> None:
+    """默认 Compose 即使被填入开发项，也会被真实配置校验拒绝。"""
+    dev_header_env = _rendered({**STRONG_ENV, "AUTH_MODE": "dev_header"})["services"]["api"][
+        "environment"
+    ]
+    with pytest.raises(ValidationError, match="dev_header"):
+        _settings_from_render(dev_header_env)
+
+    http_env = _rendered(
+        {**STRONG_ENV, "OIDC_JWKS_URL": "http://idp.example.com/jwks.json"}
+    )["services"]["api"]["environment"]
+    with pytest.raises(ValidationError, match="OIDC_JWKS_URL"):
+        _settings_from_render(http_env)

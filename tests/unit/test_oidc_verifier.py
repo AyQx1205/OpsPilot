@@ -204,13 +204,13 @@ async def test_wrong_issuer_or_audience_rejected(rsa_key: rsa.RSAPrivateKey) -> 
 
 async def test_required_claims_missing_rejected(rsa_key: rsa.RSAPrivateKey) -> None:
     verifier = _verifier(_settings())
-    for claim in ("sub", "nbf", "exp"):
+    # nbf 不是必需 claim；其余核心 claim 缺失必须拒绝
+    for claim in ("sub", "exp", "iss", "aud"):
         payload = {
             "sub": "idp-alice",
             "iss": ISSUER,
             "aud": AUDIENCE,
             "iat": int(datetime.now(UTC).timestamp()),
-            "nbf": int(datetime.now(UTC).timestamp()),
             "exp": int((datetime.now(UTC) + timedelta(minutes=5)).timestamp()),
         }
         payload.pop(claim)
@@ -219,6 +219,39 @@ async def test_required_claims_missing_rejected(rsa_key: rsa.RSAPrivateKey) -> N
             rsa_key,
             algorithm="RS256",
             headers={"kid": KID},
+        )
+        with pytest.raises(TokenInvalid):
+            await verifier.verify(token)
+
+
+async def test_missing_nbf_is_accepted(rsa_key: rsa.RSAPrivateKey) -> None:
+    """标准 OIDC access token 不一定包含 nbf；缺失时应正常验签。"""
+    now = datetime.now(UTC)
+    token = jwt.encode(
+        {
+            "sub": "idp-alice",
+            "iss": ISSUER,
+            "aud": AUDIENCE,
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=5)).timestamp()),
+        },
+        rsa_key,
+        algorithm="RS256",
+        headers={"kid": KID},
+    )
+    verifier = _verifier(_settings())
+    claims = await verifier.verify(token)
+    assert claims["sub"] == "idp-alice"
+    assert "nbf" not in claims
+
+
+async def test_invalid_nbf_type_rejected(rsa_key: rsa.RSAPrivateKey) -> None:
+    """nbf 存在时必须是整数时间戳；字符串与浮点都拒绝。"""
+    verifier = _verifier(_settings(oidc_leeway_seconds=0))
+    for bad_value in ("not-a-number", 1.5, [1, 2]):
+        token = _token(
+            rsa_key,
+            claims={"nbf": bad_value},
         )
         with pytest.raises(TokenInvalid):
             await verifier.verify(token)
@@ -338,11 +371,37 @@ async def test_idp_unavailable_without_cache_is_503() -> None:
 async def test_idp_unavailable_with_cached_key_still_verifies(
     rsa_key: rsa.RSAPrivateKey, jwks: FakeJwks
 ) -> None:
+    """缓存未过期时 IdP 不可用可继续使用缓存 key（不触发刷新）。"""
     verifier = _verifier(_settings())
     await verifier.verify(_token(rsa_key))
+    calls_after_first = jwks.calls
     jwks.available = False
     claims = await verifier.verify(_token(rsa_key))
     assert claims["sub"] == "idp-alice"
+    assert jwks.calls == calls_after_first  # 未过期，不尝试刷新
+
+
+async def test_ttl_expired_refresh_failure_is_503_without_stale_key(
+    rsa_key: rsa.RSAPrivateKey, jwks: FakeJwks
+) -> None:
+    """TTL 过期且刷新失败时必须 503，不能回退使用过期公钥。"""
+    now = [2000.0]
+    cache = JwksCache(
+        jwks_url=JWKS_URL,
+        ttl_seconds=10,
+        refresh_cooldown_seconds=0,
+        timeout_seconds=1,
+        fetcher=lambda: _current_fetch(),
+        clock=lambda: now[0],
+    )
+    verifier = JwtVerifier(_settings(), cache=cache)
+    await verifier.verify(_token(rsa_key))
+
+    now[0] += 11  # 超过 TTL
+    jwks.available = False
+    with pytest.raises(AuthUnavailable):
+        await verifier.verify(_token(rsa_key))
+    assert cache.key_count >= 1  # 缓存仍在，但已过期，不允许继续使用
 
 
 def _cache_with(fake: FakeJwks) -> JwksCache:

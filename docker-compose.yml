@@ -17,7 +17,8 @@ name: opspilot
 x-app-env: &app-env
   APP_ENV: docker
   # 认证模式必须显式选择；docker 环境只允许 oidc_jwt（dev_header 会被配置校验拒绝）
-  AUTH_MODE: ${AUTH_MODE:?AUTH_MODE is required (use oidc_jwt in docker)}
+  # 默认强制正式 OIDC；本地开发由 docker-compose.dev.yml 覆盖为 dev_header
+  AUTH_MODE: ${AUTH_MODE:-oidc_jwt}
   OIDC_ISSUER: ${OIDC_ISSUER:-}
   OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
   OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}

@@ -4,10 +4,11 @@
 1. 只信任本地配置的 `OIDC_JWKS_URL`；token 头里的 `jku` / `x5u` / `jwk` 一律忽略
    （从不据此取 key），避免攻击者指定公钥来源。
 2. 算法强制非对称白名单（RS/ES/PS），拒绝 `none` 与 HS*（防止公钥当 HMAC 密钥用）。
-3. 校验签名、`iss`、`aud`、`exp`、`nbf`、`sub` 与 `kid`；`iat` 只做参考。
-4. JWKS 缓存带 TTL；遇到未知 `kid` 时**单次**强制刷新，并用冷却时间限制刷新频率；
-   IdP 不可用且缓存中没有可用 key 时抛 `AuthUnavailable`（由 API 映射为 503），
-   绝不回退到 Header 或未验签的 claims。
+3. 校验签名、`iss`、`aud`、`exp`、`sub` 与 `kid`；`nbf` 可选，存在时必须为整数并校验
+   （缺失 nbf 的标准 access token 仍然有效）；`iat` 只做参考。
+4. JWKS 缓存带 TTL；遇到未知 `kid` 时**单次**强制刷新，并用冷却时间限制刷新频率。
+   缓存未过期时 IdP 不可用可继续使用缓存 key；TTL 已过期且刷新失败时抛
+   `AuthUnavailable`（由 API 映射为 503），**不使用过期公钥**，也不回退 Header。
 5. 令牌内容不写日志：异常消息只包含错误类别，不包含 token 或 claims。
 """
 
@@ -78,7 +79,12 @@ class JwksCache:
 
     async def _fetch_http(self) -> dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            # httpx 默认验证 TLS 证书且不跟随重定向；这里显式固定，避免被改成不安全行为
+            async with httpx.AsyncClient(
+                timeout=self._timeout,
+                verify=True,
+                follow_redirects=False,
+            ) as client:
                 response = await client.get(self._url)
                 response.raise_for_status()
                 payload = response.json()
@@ -131,8 +137,9 @@ class JwksCache:
     async def get_key(self, kid: str) -> Any:
         """返回 kid 对应的公钥；未知 kid 触发一次受冷却限制的刷新。"""
         async with self._lock:
-            if self._is_stale() or not self._keys:
-                await self._refresh()
+            # TTL 过期（或从未加载）：刷新失败时不能继续使用过期公钥
+            if self._is_stale() and not await self._refresh():
+                raise AuthUnavailable("身份服务不可用")
             key = self._keys.get(kid)
             if key is not None:
                 return key
@@ -159,7 +166,8 @@ class JwksCache:
 class JwtVerifier:
     """校验 OIDC access token，返回已验签的 claims。"""
 
-    _REQUIRED_CLAIMS = ("exp", "nbf", "sub", "iss", "aud")
+    # nbf 不是必需 claim：存在时由 PyJWT 校验，缺失时不阻断标准 access token
+    _REQUIRED_CLAIMS = ("exp", "sub", "iss", "aud")
 
     def __init__(self, settings: Settings, *, cache: JwksCache | None = None) -> None:
         if not settings.uses_oidc:
@@ -225,6 +233,12 @@ class JwtVerifier:
             raise TokenInvalid("令牌缺少有效 sub")
         if len(subject) > 255:
             raise TokenInvalid("令牌 sub 过长")
+        # nbf 可选；存在时必须是整数时间戳（拒绝 float/bool 等非法类型）
+        if "nbf" in claims and (
+            isinstance(claims["nbf"], bool)
+            or not isinstance(claims["nbf"], int)
+        ):
+            raise TokenInvalid("令牌 nbf 类型无效")
         claims["sub"] = subject.strip()
         return claims
 

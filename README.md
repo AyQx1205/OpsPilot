@@ -193,7 +193,7 @@ python -m venv .venv
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
 ```
 
-dev overlay 的宿主端口为 `15432`（PostgreSQL）与 `16379`（Redis），只绑定 `127.0.0.1`，避免与本机已安装的 5432/6379 冲突。默认的 `docker compose up`（不带 dev overlay）不发布任何宿主机端口，只适合容器内网访问或生产部署。
+dev overlay 的宿主端口为 `15432`（PostgreSQL）与 `16379`（Redis），只绑定 `127.0.0.1`，避免与本机已安装的 5432/6379 冲突。它同时把应用服务切到 `APP_ENV=local` + `AUTH_MODE=dev_header`（开发态 `X-User-Id` 身份），不需要 OIDC 参数。默认的 `docker compose up`（不带 dev overlay）不发布任何宿主机端口，且保持 `APP_ENV=docker` + `AUTH_MODE=oidc_jwt` 的生产限制，只适合容器内网访问或生产部署。
 
 ### 6.5 初始化数据库与演示数据
 
@@ -308,8 +308,14 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | `OIDC_LEEWAY_SECONDS` | `30` | `exp` / `nbf` 时钟偏移容忍 |
 
 JWT 校验要求：非对称算法白名单、`kid` 必须存在、签名有效、`iss`/`aud` 精确匹配、
-`exp`/`nbf`/`sub` 必须存在且有效。无效令牌返回 `401 UNAUTHORIZED`；IdP 不可用且
-本地没有可用 key 时返回 `503 AUTH_UNAVAILABLE`，**绝不回退到 Header**。
+`exp`/`sub` 必须存在且有效；`nbf` 可选，存在时必须是整数并校验（未来时间拒绝）。
+无效令牌返回 `401 UNAUTHORIZED`；IdP 不可用且本地没有可用 key（或缓存已过 TTL）
+时返回 `503 AUTH_UNAVAILABLE`，**绝不回退到 Header、也不使用过期公钥**。
+
+传输安全：`APP_ENV=docker` 且 `AUTH_MODE=oidc_jwt` 时，`OIDC_ISSUER` 与
+`OIDC_JWKS_URL` 必须是规范的 HTTPS URL（HTTP 会在启动校验阶段被拒绝）；
+`local`/`test` 允许显式使用 HTTP 以对接本地 IdP/测试桩。拉取 JWKS 使用 httpx
+默认的证书校验，且不跟随重定向。
 本地用户映射只按 `users.external_subject` 精确匹配，不按 username/email 回退、不自动建用户。
 
 ### 7.5 LLM 与向量
@@ -602,7 +608,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres re
 **默认安全 Compose 与 dev overlay**
 
 - `docker-compose.yml`（默认）：**不发布任何宿主机端口**。适用于生产/网关前置部署，或只在容器内网通过服务名访问。
-- `docker-compose.dev.yml`（本地开发 overlay）：只把本地开发需要的端口发布到 `127.0.0.1`（PostgreSQL `15432`、Redis `16379`、API `8000`、MCP `8001`，启用 milvus profile 时 `19530`）。**必须和主文件一起使用**，不单独运行。
+- `docker-compose.dev.yml`（本地开发 overlay）：只把本地开发需要的端口发布到 `127.0.0.1`（PostgreSQL `15432`、Redis `16379`、API `8000`、MCP `8001`，启用 milvus profile 时 `19530`），并把应用服务改为 `APP_ENV=local` + `AUTH_MODE=dev_header`。**必须和主文件一起使用**，不单独运行；默认 Compose 仍是 `docker` + `oidc_jwt`。
 
 **部署步骤（默认安全 Compose）**
 

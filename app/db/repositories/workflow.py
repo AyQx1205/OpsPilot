@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 
 from app.db.models.enums import ApprovalStatus, RequestStatus, RequestType
+from app.db.models.projects import ProjectMember
 from app.db.models.workflow import Approval, Execution, OpRequest, Task, TaskEvent
 from app.db.repositories.base import BaseRepository, fetch_page
 
@@ -24,6 +25,12 @@ class TaskRepository(BaseRepository):
     async def get_by_client_request_id(self, client_request_id: str) -> Task | None:
         return await self.session.scalar(
             select(Task).where(Task.client_request_id == client_request_id)
+        )
+
+    async def get_owned(self, task_id: uuid.UUID, user_id: int) -> Task | None:
+        """按 owner 直接取任务；不存在与无权同一次查询返回 None。"""
+        return await self.session.scalar(
+            select(Task).where(Task.id == task_id, Task.user_id == user_id)
         )
 
     async def next_event_seq(self, task_id: uuid.UUID) -> int:
@@ -143,6 +150,20 @@ class OpRequestRepository(BaseRepository):
             stmt = stmt.where(OpRequest.task_id != exclude_task_id)
         return await self.session.scalar(stmt)
 
+    async def get_visible_to(self, request_id: int, user_id: int) -> OpRequest | None:
+        """按项目成员关系在 SQL 侧取申请单：非成员与不存在统一返回 None。"""
+        member = (
+            select(ProjectMember.id)
+            .where(
+                ProjectMember.project_id == OpRequest.project_id,
+                ProjectMember.user_id == user_id,
+            )
+            .exists()
+        )
+        return await self.session.scalar(
+            select(OpRequest).where(OpRequest.id == request_id, member)
+        )
+
 
 class ApprovalRepository(BaseRepository):
     async def get(self, approval_id: int) -> Approval | None:
@@ -188,6 +209,22 @@ class ApprovalRepository(BaseRepository):
             select(Approval).where(
                 Approval.request_id == request_id, Approval.status == ApprovalStatus.PENDING
             )
+        )
+
+    async def get_visible_to(self, approval_id: int, user_id: int) -> Approval | None:
+        """按审批单所属申请的项目成员关系取值；非成员与不存在统一返回 None。"""
+        member = (
+            select(ProjectMember.id)
+            .where(
+                ProjectMember.project_id == OpRequest.project_id,
+                ProjectMember.user_id == user_id,
+            )
+            .exists()
+        )
+        return await self.session.scalar(
+            select(Approval)
+            .join(OpRequest, OpRequest.id == Approval.request_id)
+            .where(Approval.id == approval_id, member)
         )
 
     async def list_pending_expired(

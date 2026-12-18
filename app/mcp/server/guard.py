@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.errors import AppError
+from app.core.roles import ROLE_RANK
 from app.db.models.audit import AuditLog
 from app.db.models.enums import (
     ActorType,
@@ -47,13 +48,7 @@ from app.services.permission_service import has_permission
 
 logger = logging.getLogger(__name__)
 
-# 角色等级：高等级可授予低等级权限码
-ROLE_RANK: dict[UserRole, int] = {
-    UserRole.OWNER: 3,
-    UserRole.MAINTAINER: 2,
-    UserRole.DEVELOPER: 1,
-    UserRole.VIEWER: 0,
-}
+# 角色等级从 `app.core.roles` 引入（单一事实来源）；此处保留同名导入供既有调用方使用
 
 # 角色隐含的能力（显式 permissions 表可在此基础上追加）
 ROLE_CAPABILITIES: dict[UserRole, frozenset[str]] = {
