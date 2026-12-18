@@ -23,7 +23,7 @@ class OpenAICompatClient:
         self._model = ChatOpenAI(
             model=settings.openai_model,
             base_url=settings.openai_base_url,
-            api_key=settings.openai_api_key,
+            api_key=settings.openai_api_key.get_secret_value(),
             temperature=0.0,
             timeout=settings.llm_timeout_seconds,
             max_retries=0,

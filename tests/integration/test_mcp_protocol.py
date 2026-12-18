@@ -47,10 +47,10 @@ async def test_streamable_http_session(settings: Any, clean_db: None) -> None:
 
         client = MCPToolClient(
             url=f"{base_url}/mcp",
-            token=settings.mcp_service_token,
+            token=settings.mcp_service_token.get_secret_value(),
             timeout=10,
             user_id=3,
-            user_token_secret=settings.mcp_user_token_secret,
+            user_token_secret=settings.mcp_user_token_secret.get_secret_value(),
             user_token_ttl_seconds=settings.mcp_user_token_ttl_seconds,
         )
         try:

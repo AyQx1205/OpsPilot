@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from conftest import TEST_MCP_USER_TOKEN_SECRET
 from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 from sqlalchemy import delete, func, select
@@ -28,7 +29,7 @@ from app.db.models.enums import (
 )
 from app.db.models.workflow import Approval, OpRequest, Task
 from app.db.session import Database
-from app.mcp.auth import DEV_USER_TOKEN_SECRET, mint_user_token
+from app.mcp.auth import mint_user_token
 from app.mcp.server import database as mcp_database
 from app.mcp.server.app import mcp
 from app.services.seed_service import seed_all
@@ -67,7 +68,7 @@ class Caller:
         actor = arguments.get("actor")
         if isinstance(actor, int) and "actor_token" not in arguments:
             arguments["actor_token"] = mint_user_token(
-                actor, tool=name, secret=DEV_USER_TOKEN_SECRET
+                actor, tool=name, secret=TEST_MCP_USER_TOKEN_SECRET
             )
         assert self._session is not None
         payload = (await self._session.call_tool(name, arguments)).structuredContent

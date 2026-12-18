@@ -1,25 +1,38 @@
 name: opspilot
 
-# 完整部署：
-#   基础服务 + api + mcp + worker + beat
-#   docker compose up -d
-# 可选 Milvus standalone（默认用 Milvus Lite 文件，无需额外容器）：
+# 默认（安全）部署：
+#   docker compose up -d --build
+#   不向宿主机发布任何端口；只通过容器网络访问 PostgreSQL / Redis / API / MCP。
+#
+# 本地开发使用 dev overlay（所有发布端口只绑定 127.0.0.1）：
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+#
+# 生成强凭证（拒绝覆盖已有 .env，且不回显密钥）：
+#   python scripts/generate_env.py
+#
+# 可选 Milvus standalone（需要额外设置 MINIO_ROOT_USER / MINIO_ROOT_PASSWORD）：
 #   docker compose --profile milvus up -d
 #   同时把 VECTOR_DB_URI 设为 http://milvus:19530
 
 x-app-env: &app-env
   APP_ENV: docker
-  # 安全密钥：仅应用服务需要；留空时应用启动校验会失败（fail-closed）。
-  # 基础设施服务（postgres/redis）不使用该 anchor，可单独启动而不提供这些密钥。
-  ADMIN_TOKEN: ${ADMIN_TOKEN:-}
   # 可信头身份默认关闭；演示环境需在 .env 显式设置 ALLOW_HEADER_AUTH=true
   ALLOW_HEADER_AUTH: ${ALLOW_HEADER_AUTH:-false}
   LOG_JSON: "true"
-  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-opspilot}:${POSTGRES_PASSWORD:-opspilot}@postgres:5432/${POSTGRES_DB:-opspilot}
-  REDIS_URL: redis://redis:6379/0
+  # 安全密钥：留空时应用启动校验会失败（fail-closed），不提供弱默认值
+  ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+  # 数据库/缓存使用组件配置；密码由应用拼装 URL，不需要手工 percent-encode
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: ${POSTGRES_USER:-opspilot}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+  POSTGRES_DB: ${POSTGRES_DB:-opspilot}
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_DB: "0"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
   MCP_SERVER_URL: http://mcp-server:8001/mcp
-  MCP_SERVICE_TOKEN: ${MCP_SERVICE_TOKEN:-dev-mcp-token}
-  # 用户身份令牌签名密钥：完整应用必须显式设置非默认值
+  MCP_SERVICE_TOKEN: ${MCP_SERVICE_TOKEN:-}
   MCP_USER_TOKEN_SECRET: ${MCP_USER_TOKEN_SECRET:-}
   MCP_USER_TOKEN_TTL_SECONDS: ${MCP_USER_TOKEN_TTL_SECONDS:-300}
   TASK_TRIGGER: celery
@@ -37,15 +50,18 @@ services:
     container_name: opspilot-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-opspilot}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opspilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: ${POSTGRES_DB:-opspilot}
       TZ: Asia/Shanghai
-    ports:
-      - "${POSTGRES_PORT:-15432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-opspilot} -d ${POSTGRES_DB:-opspilot}"]
+      # 真实认证查询：必须用密码登录成功并执行 SELECT 1，而不只是端口可连
+      test:
+        [
+          "CMD-SHELL",
+          "PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -tAc 'SELECT 1' | grep -q 1",
+        ]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -53,13 +69,15 @@ services:
   redis:
     image: redis:7-alpine
     container_name: opspilot-redis
-    command: ["redis-server", "--appendonly", "yes"]
-    ports:
-      - "${REDIS_PORT:-16379}:6379"
+    environment:
+      # 与命令、健康检查、应用、Celery broker/backend 共用同一个密码。
+      # 密码经容器变量注入，不出现在命令行字面量与健康检查字面量里。
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
     volumes:
       - redisdata:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -84,8 +102,6 @@ services:
     environment:
       <<: *app-env
       TASK_TRIGGER: inline
-    ports:
-      - "${MCP_PORT:-8001}:8001"
     depends_on:
       postgres:
         condition: service_healthy
@@ -108,8 +124,6 @@ services:
       dockerfile: docker/Dockerfile
     container_name: opspilot-api
     environment: *app-env
-    ports:
-      - "${API_PORT:-8000}:8000"
     volumes:
       # BM25/Milvus Lite 索引与 worker 共享（ingest 只需执行一次）
       - appdata:/app/data
@@ -187,11 +201,21 @@ services:
     container_name: opspilot-minio
     profiles: ["milvus"]
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      # 不再提供内置弱默认值；未启用 milvus profile 时不要求这两项
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
     volumes:
       - miniodata:/minio_data
-    command: minio server /minio_data --console-address ":9001"
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        if [ -z "$${MINIO_ROOT_USER:-}" ] || [ -z "$${MINIO_ROOT_PASSWORD:-}" ]; then
+          echo "MINIO_ROOT_USER / MINIO_ROOT_PASSWORD are required for the milvus profile" >&2
+          exit 1
+        fi
+        exec minio server /minio_data --console-address ":9001"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
       interval: 30s
@@ -210,8 +234,6 @@ services:
       MINIO_ADDRESS: minio:9000
     volumes:
       - milvusdata:/var/lib/milvus
-    ports:
-      - "${MILVUS_PORT:-19530}:19530"
     depends_on:
       etcd:
         condition: service_healthy

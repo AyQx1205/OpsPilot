@@ -141,6 +141,7 @@ OpsPilot/
 ├── docker/                # Dockerfile
 ├── docs/                  # 架构、数据库、工作流、MCP、安全边界、技术讲解
 ├── docker-compose.yml
+├── docker-compose.dev.yml # 本地开发 overlay（端口只绑定 127.0.0.1）
 ├── pyproject.toml
 └── .env.example
 ```
@@ -165,21 +166,34 @@ python -m venv .venv
 
 ### 6.3 生成配置文件
 
+使用脚本生成带随机强凭证的 `.env`（拒绝覆盖已有文件，且不回显密钥）：
+
 ```powershell
-Copy-Item .env.example .env
+# Windows
+.\.venv\Scripts\python.exe scripts\generate_env.py
+
+# Linux / macOS
+.venv/bin/python scripts/generate_env.py
 ```
 
-本地开发可直接使用示例值；**Docker 部署必须替换默认密钥**，见 [7.9 环境差异与强制校验](#79-环境差异与强制校验)。
+也可以把生成结果写到新路径（目标已存在时仍会拒绝覆盖）：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\generate_env.py --output .env.local
+```
+
+`.env.example` 不包含任何可直接使用的密钥；五类凭证（`ADMIN_TOKEN`、`MCP_SERVICE_TOKEN`、`MCP_USER_TOKEN_SECRET`、`POSTGRES_PASSWORD`、`REDIS_PASSWORD`）缺失或沿用历史弱默认值都会让服务启动失败，见 [7.9 环境差异与强制校验](#79-环境差异与强制校验)。
 
 > 单进程演示建议在 `.env` 中设置 `TASK_TRIGGER=inline`。`.env.example` 默认是 `celery`，此时必须同时启动 worker/beat，否则提交任务会返回 `503 BROKER_UNAVAILABLE`。
 
 ### 6.4 启动基础设施
 
 ```powershell
-docker compose up -d postgres redis
+# 本地开发必须叠加 dev overlay：只有它会把端口发布到 127.0.0.1
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
 ```
 
-宿主端口映射为 `15432`（PostgreSQL）与 `16379`（Redis），避免与本机已安装的 5432/6379 冲突。
+dev overlay 的宿主端口为 `15432`（PostgreSQL）与 `16379`（Redis），只绑定 `127.0.0.1`，避免与本机已安装的 5432/6379 冲突。默认的 `docker compose up`（不带 dev overlay）不发布任何宿主机端口，只适合容器内网访问或生产部署。
 
 ### 6.5 初始化数据库与演示数据
 
@@ -249,12 +263,18 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `DATABASE_URL` | **必填** | 必须为 `postgresql+asyncpg://...` |
+| `POSTGRES_HOST` / `POSTGRES_PORT` | `127.0.0.1` / `5432` | PostgreSQL 地址（组件配置主入口） |
+| `POSTGRES_USER` / `POSTGRES_DB` | `opspilot` / `opspilot` | 数据库用户与库名 |
+| `POSTGRES_PASSWORD` | **必填（强）** | 原始密码；应用用 SQLAlchemy URL 自动 percent-encode，可含 `@ : / ? # % +` 等特殊字符 |
+| `DATABASE_URL` | 空 | 仅作兼容覆盖入口；显式给出时优先于组件配置，**直接 URL 必须自行 percent-encode 密码**，密码同样通过强校验 |
 | `DB_ECHO` | `false` | 输出 SQL |
 | `DB_POOL_SIZE` | `5` | 连接池大小（1–50） |
 | `DB_MAX_OVERFLOW` | `5` | 池溢出上限（0–50） |
 | `DB_CONNECT_TIMEOUT` | `5` | 连接超时（秒） |
-| `REDIS_URL` | **必填** | `redis://` 或 `rediss://` |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_DB` | `127.0.0.1` / `6379` / `0` | Redis 组件配置 |
+| `REDIS_USERNAME` | 空 | 可选 ACL 用户名；使用默认用户时留空 |
+| `REDIS_PASSWORD` | **必填（强）** | 原始密码；应用自动 percent-encode。缓存、锁、幂等键与 Celery broker/backend 共用同一个密码 |
+| `REDIS_URL` | 空 | 仅作兼容覆盖入口；同样是“显式优先 + 必须自行编码 + 强校验” |
 | `REDIS_KEY_PREFIX` | `opspilot` | 键前缀，避免与其他项目共用实例时冲突 |
 | `CACHE_TTL_SECONDS` | `60` | 只读缓存 TTL；`0` 表示停用缓存（不写永久键） |
 
@@ -262,7 +282,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `ADMIN_TOKEN` | 空 | 管理接口令牌（请求头 `X-Admin-Token`）。**空值即关闭管理接口**；Docker 环境必须显式设置非默认值 |
+| `ADMIN_TOKEN` | 空 | 管理接口令牌（请求头 `X-Admin-Token`）。必须为 16 位以上随机强凭证，缺失或弱值启动失败 |
 | `ALLOW_HEADER_AUTH` | `true` | 是否接受可信头 `X-User-Id`（开发态简化方案）。Docker 环境必须显式声明 |
 
 ### 7.4 LLM 与向量
@@ -287,8 +307,8 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `MCP_SERVER_URL` | `http://127.0.0.1:8001/mcp` | MCP streamable-http 地址 |
-| `MCP_SERVICE_TOKEN` | `dev-mcp-token` | 服务身份令牌（`Authorization: Bearer ...`），只证明调用方是主应用/Worker |
-| `MCP_USER_TOKEN_SECRET` | `dev-mcp-user-secret` | 用户身份令牌 HMAC 密钥；主应用签发、MCP 独立验签。Docker 环境必须非默认 |
+| `MCP_SERVICE_TOKEN` | 空，**必填（强）** | 服务身份令牌（`Authorization: Bearer ...`），只证明调用方是主应用/Worker；无默认值、无测试自动注入 |
+| `MCP_USER_TOKEN_SECRET` | 空，**必填（强）** | 用户身份令牌 HMAC 密钥；主应用签发、MCP 独立验签。主应用与 MCP 必须一致 |
 | `MCP_USER_TOKEN_TTL_SECONDS` | `300` | 用户令牌有效期（30–3600 秒） |
 | `MCP_TIMEOUT_SECONDS` | `10` | MCP 调用超时 |
 
@@ -318,20 +338,23 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `opspilot` | 数据库初始化参数 |
-| `POSTGRES_PORT` / `REDIS_PORT` | `15432` / `16379` | 宿主端口映射 |
-| `API_PORT` / `MCP_PORT` / `MILVUS_PORT` | `8000` / `8001` / `19530` | 宿主端口映射 |
+| `POSTGRES_PASSWORD` | **必填（强）** | 同时用于 postgres 容器初始化、认证健康检查与应用连接；缺少时 `docker compose config` 直接失败 |
+| `REDIS_PASSWORD` | **必填（强）** | 同时用于 Redis `--requirepass`、健康检查、应用与 Celery broker/backend |
+| `POSTGRES_PORT` / `REDIS_PORT` | `15432` / `16379` | **仅 dev overlay** 的 `127.0.0.1` 端口映射 |
+| `API_PORT` / `MCP_PORT` / `MILVUS_PORT` | `8000` / `8001` / `19530` | **仅 dev overlay** 的 `127.0.0.1` 端口映射 |
+| `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` | 空 | 仅 `--profile milvus` 需要；启用后容器启动会校验非空，不再有 `minioadmin` 弱默认值 |
 
 ### 7.9 环境差异与强制校验
 
 | 行为 | `local` | `test` | `docker` |
 |---|---|---|---|
-| `ADMIN_TOKEN` | 可用开发值 | 自动注入固定值 | **必须非默认值**，否则启动失败 |
-| `MCP_USER_TOKEN_SECRET` | 可用开发值 | 可用开发值 | **必须非默认值**，否则启动失败 |
+| 五类凭证（ADMIN / MCP_SERVICE / MCP_USER / Postgres / Redis） | **全部必填且强校验** | **全部必填且强校验** | **全部必填且强校验** |
+| 历史默认值（`dev-admin-token`、`dev-mcp-token`、`dev-mcp-user-secret`、`opspilot` 等） | 拒绝 | 拒绝 | 拒绝 |
+| 测试环境自动注入弱令牌 | — | **已删除** | — |
 | `ALLOW_HEADER_AUTH` | 默认开启 | 默认开启 | **必须显式声明** `true`/`false` |
 | 裸头身份 | 允许（开发态） | 允许（测试） | 由 `ALLOW_HEADER_AUTH` 决定 |
 
-生产部署前至少完成：替换 `ADMIN_TOKEN` 与 `MCP_USER_TOKEN_SECRET`、关闭 `ALLOW_HEADER_AUTH` 并接入真实鉴权（详见 [docs/security-boundary.md](docs/security-boundary.md)）。
+五类凭证缺失、过短（< 16 位）、字符分布过低或命中历史默认值时，`Settings` 校验失败并只报告变量名、不回显值。`SecretStr` 字段在 repr、异常与健康响应中均被脱敏。生产部署前还应关闭 `ALLOW_HEADER_AUTH` 并接入真实鉴权（详见 [docs/security-boundary.md](docs/security-boundary.md)）。
 
 ## 8. 使用示例
 
@@ -509,7 +532,8 @@ python -m alembic downgrade base    # 回滚
 .\.venv\Scripts\python.exe -m pytest -q -m "not integration"
 
 # 全量测试（集成测试需要 PG/Redis；会自动创建 opspilot_test 库并执行迁移）
-docker compose up -d postgres redis
+.\.venv\Scripts\python.exe scripts\generate_env.py   # 如尚未生成 .env
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
 .\.venv\Scripts\python.exe -m pytest -q
 
 # 覆盖率
@@ -523,6 +547,16 @@ docker compose up -d postgres redis
 约定：
 
 - 测试分为 `unit` 与 `integration`，集成测试通过 `-m integration` 选择；测试库 `opspilot_test` 与开发库隔离，每个用例前清理数据。
+- 集成测试连接的是**带认证**的 PostgreSQL / Redis：默认读取 `TEST_DATABASE_URL` / `TEST_REDIS_URL`（未提供时使用 conftest 中的测试地址与强密码占位值）。测试不再依赖或自动注入任何弱默认凭证。
+- 连接 Docker 里的认证服务时，可显式提供测试连接串（密码需自行 percent-encode）：
+
+  ```powershell
+  $env:TEST_DATABASE_URL = "postgresql+asyncpg://opspilot:<POSTGRES_PASSWORD>@127.0.0.1:15432/opspilot"
+  $env:TEST_REDIS_URL = "redis://:<REDIS_PASSWORD>@127.0.0.1:16379/0"
+  .\.venv\Scripts\python.exe -m pytest -q
+  ```
+
+- `tests/integration/test_compose_env.py` 只调用 `docker compose config` 做静态渲染，不需要 daemon；`tests/integration/test_infrastructure_auth.py` 需要真实的认证 PostgreSQL / Redis（Redis 需要 ACL/requirepass）。环境缺少认证服务时这部分测试会失败，应补齐环境，而不是放宽校验。
 - 新增行为必须有对应回归用例；涉及并发/状态机的修改需要覆盖竞争路径。
 - `ruff` 规则集见 `pyproject.toml`（`E,F,I,UP,B,SIM,ASYNC`，行宽 100）；`mypy` 开启 `disallow_untyped_defs`。
 
@@ -538,33 +572,48 @@ docker compose up -d postgres redis
 | `beat` | Celery beat，按 `APPROVAL_SCAN_SECONDS` 扫描审批超时 |
 | `etcd` / `minio` / `milvus` | 可选，`--profile milvus` 时启用 |
 
-**部署步骤**
+**默认安全 Compose 与 dev overlay**
+
+- `docker-compose.yml`（默认）：**不发布任何宿主机端口**。适用于生产/网关前置部署，或只在容器内网通过服务名访问。
+- `docker-compose.dev.yml`（本地开发 overlay）：只把本地开发需要的端口发布到 `127.0.0.1`（PostgreSQL `15432`、Redis `16379`、API `8000`、MCP `8001`，启用 milvus profile 时 `19530`）。**必须和主文件一起使用**，不单独运行。
+
+**部署步骤（默认安全 Compose）**
 
 ```powershell
-# 1) 准备密钥（Docker 环境强制非默认值）
-#    在 .env 中设置：
-#    ADMIN_TOKEN=<随机字符串>
-#    MCP_USER_TOKEN_SECRET=<随机字符串>
-#    ALLOW_HEADER_AUTH=true   # 仅演示；生产应设为 false 并接入真实鉴权
+# 1) 生成强密钥（拒绝覆盖已有 .env，且不回显密钥）
+.\.venv\Scripts\python.exe scripts\generate_env.py
 
-# 2) 启动完整栈（migrate 会自动执行迁移）
+# 2) 启动完整栈（migrate 会自动执行迁移；不发布任何宿主机端口）
 docker compose up -d --build
 
 # 3) 初始化演示数据与知识库（api 与 worker 共享 appdata 卷）
 docker compose exec api python scripts/seed_demo.py
 docker compose exec api python scripts/ingest_kb.py
 
-# 4) 可选：Milvus standalone
+# 4) 可选：Milvus standalone（需要先在 .env 填 MINIO_ROOT_USER / MINIO_ROOT_PASSWORD）
 docker compose --profile milvus up -d
 #    并把 VECTOR_DB_URI 设为 http://milvus:19530
 ```
+
+**本地开发（带端口映射）**
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+```
+
+**从旧环境迁移**
+
+1. **旧 `.env`**：旧示例中的 `ADMIN_TOKEN=dev-admin-token`、`MCP_SERVICE_TOKEN=dev-mcp-token`、`MCP_USER_TOKEN_SECRET=dev-mcp-user-secret`、`POSTGRES_PASSWORD=opspilot` 与不带密码的 `REDIS_URL` 都会被新的强校验拒绝。请删除 `.env` 后重新运行 `scripts/generate_env.py`（脚本拒绝覆盖已有文件），或手工把五个凭证替换为随机强值并改回组件变量。
+2. **旧的直接 URL**：如果 `.env` 里保留了 `DATABASE_URL` / `REDIS_URL`，它们会覆盖组件配置。请删除这两行、改用 `POSTGRES_*` / `REDIS_*` 组件变量；如确需保留 URL，密码必须自行 percent-encode 且通过强校验。
+3. **已有 `pgdata` 卷**：PostgreSQL 只在首次初始化空卷时读取 `POSTGRES_PASSWORD`。已有卷不会自动改密码——要么继续使用旧密码（但旧密码可能不满足强校验，需先在库内 `ALTER USER` 改成强密码），要么备份后删除卷再初始化。删除卷会清空数据，必须先确认备份。
+4. **已有 `redisdata` 卷**：Redis 现在强制 `requirepass`；旧数据仍可读取，但客户端必须使用新的 `REDIS_PASSWORD`（AOF 中不会保存密码）。如启用 ACL 用户，请保证 `REDIS_USERNAME` 与密码匹配。
 
 验收与运维建议：
 
 - `docker compose ps` 确认 `migrate` 为 `exited (0)`，其余服务为 `healthy`。
 - API 与 MCP 均暴露健康检查；`beat` 依赖 Redis，worker 依赖 PostgreSQL / Redis / MCP。
 - 数据卷：`pgdata`、`redisdata`、`appdata`（BM25 与 Milvus Lite，api/worker 共享）。
-- 生产环境还应：关闭 `ALLOW_HEADER_AUTH`、替换 `MCP_SERVICE_TOKEN`、在网关层补限流与 TLS、为 Milvus 使用 standalone 或托管实例。
+- 生产环境还应：关闭 `ALLOW_HEADER_AUTH`、在网关层补限流与 TLS、为 Milvus 使用 standalone 或托管实例；`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` 使用强随机值。
 
 ## 16. 评测
 
@@ -596,6 +645,7 @@ python scripts\eval_retrieval.py    # 检索 hit@3 / MRR
 - 越权防护：MCP 侧不信任 `project_id`/`actor`，按库内成员关系与能力校验。
 - 一致性防护：`trigger_deploy` 校验审批 payload 与执行入参一致并加行锁。
 - 审计：申请、审批、执行、工具调用与失败收尾均留痕。
+- 基础设施安全（OPS-002）：五类凭证统一强校验、无弱默认值、`SecretStr` 脱敏；PostgreSQL/Redis 密码由组件变量拼装 URL；默认 Compose 不发布端口，dev overlay 只绑定 `127.0.0.1`；Redis 强制认证并覆盖健康检查、应用与 Celery；PostgreSQL 健康检查执行真实认证查询。
 
 更完整的边界说明见 [docs/security-boundary.md](docs/security-boundary.md)。
 
@@ -613,8 +663,11 @@ python scripts\eval_retrieval.py    # 检索 hit@3 / MRR
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 启动报“docker 环境必须显式设置非默认的 ADMIN_TOKEN” | `.env` 仍是开发默认值 | 替换 `ADMIN_TOKEN` 后重启 |
-| 启动报“必须显式设置非默认的 MCP_USER_TOKEN_SECRET” | 未配置用户令牌密钥 | 设置随机值，主应用与 MCP 保持一致 |
+| 启动报“ADMIN_TOKEN 使用了已废弃的弱默认值”/“缺失” | `.env` 仍是旧示例值或未配置 | 运行 `scripts/generate_env.py` 生成强凭证，或手动替换后重启 |
+| 启动报“MCP_SERVICE_TOKEN/MCP_USER_TOKEN_SECRET 缺失或弱值” | 未配置服务/用户令牌密钥 | 生成强随机值，主应用与 MCP 保持一致 |
+| `docker compose config` 报 `POSTGRES_PASSWORD is required` / `REDIS_PASSWORD is required` | 未设置基础设施密码 | 运行生成脚本或设置强密码；不再提供弱默认值 |
+| `docker compose up` 后宿主机访问不到端口 | 默认 Compose 不发布端口（设计如此） | 本地开发改用 `-f docker-compose.yml -f docker-compose.dev.yml` |
+| Redis / PostgreSQL 认证失败 | 密码变更但服务端未同步（尤其已有 `pgdata` 卷） | 按“从旧环境迁移”处理；不要通过恢复弱密码或空密码绕过校验 |
 | 业务接口返回 `401` “未启用可信头身份” | `ALLOW_HEADER_AUTH=false` | 演示环境设为 `true`；生产接入真实鉴权 |
 | `docker compose up` 后 API 反复重启 | 缺少必填密钥或数据库未就绪 | `docker compose logs api`，确认 `migrate` 已成功 |
 | Windows 下 Celery 启动即崩 | Prefork 与 Windows 不兼容 | 使用 `--pool=solo` |

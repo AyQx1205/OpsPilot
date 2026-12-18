@@ -65,7 +65,7 @@ def require_admin(
     settings: Annotated[Settings, Depends(get_app_settings)],
     x_admin_token: Annotated[str | None, Header(alias=ADMIN_TOKEN_HEADER)] = None,
 ) -> None:
-    ensure_admin_token(x_admin_token, settings.admin_token)
+    ensure_admin_token(x_admin_token, settings.admin_token.get_secret_value())
 
 
 async def require_user(

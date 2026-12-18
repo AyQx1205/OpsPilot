@@ -534,7 +534,9 @@ async def execute(
 
     try:
         claims = verify_user_token(
-            raw_token, tool=tool, secret=settings.mcp_user_token_secret
+            raw_token,
+            tool=tool,
+            secret=settings.mcp_user_token_secret.get_secret_value(),
         )
     except UserTokenError as exc:
         failure = ToolFailure(exc.code, exc.message)

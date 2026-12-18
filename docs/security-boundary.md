@@ -91,7 +91,30 @@ X-User-Id（开发态）
 - 审批状态不一致（pending 与终态混合、不同终态混合、申请单已漂移）时 fail-closed：拒绝恢复，不擅自修正数据。
 - `approver_id`/`comment`/`decided_at` 全部来自数据库；系统超时的审批人为 `NULL`，不从消息伪造用户 ID。
 
-## 7. 相关代码
+## 7. 基础设施凭证与网络边界（OPS-002）
+
+| 控制 | 当前实现 | 边界/说明 |
+|---|---|---|
+| 五类凭证强校验 | `ADMIN_TOKEN`、`MCP_SERVICE_TOKEN`、`MCP_USER_TOKEN_SECRET`、`POSTGRES_PASSWORD`、`REDIS_PASSWORD` 在任何环境都强制校验：至少 16 位、非历史默认值、字符分布不能过低 | 缺失、过短或弱值导致启动失败；错误信息只报变量名，不回显值 |
+| 无弱默认值 | 删除 `dev-admin-token` 自动注入、`dev-mcp-token`、`dev-mcp-user-secret`、`DEV_USER_TOKEN_SECRET`、Compose 中的 `opspilot` 密码与 `minioadmin` | 旧 `.env` 必须按 README 迁移；不保留兼容弱值 |
+| 凭证保护 | 凭证与 API Key 字段使用 `SecretStr`，只在建立连接/校验身份时取值 | 不进入 repr、异常消息、健康响应；`/readyz` 只返回检查项名称 |
+| 连接 URL 构造 | PostgreSQL/Redis 以 `POSTGRES_*` / `REDIS_*` 组件为主；原始密码由 SQLAlchemy URL / percent-encoding 拼装，psycopg DSN 重新编码 | 密码可含 `@ : / ? # % + 空格` 等特殊字符；显式 `DATABASE_URL`/`REDIS_URL` 仅作兼容覆盖且必须自行编码 |
+| Redis 认证 | Compose 使用 `requirepass`；健康检查使用 `REDISCLI_AUTH`；应用缓存/锁/幂等键与 Celery broker/backend 使用同一连接 URL 与密码 | 命令与健康检查不出现密码字面值（容器变量注入） |
+| PostgreSQL 认证 | Compose 要求强密码；健康检查通过 `psql` + `SELECT 1` 真实登录查询 | 不再使用只探测端口的 `pg_isready` |
+| 端口暴露 | 默认 Compose 不发布任何宿主机端口；`docker-compose.dev.yml` 的发布端口全部绑定 `127.0.0.1` | 生产通过网关/内网访问；不要用 dev overlay 暴露公网 |
+| MinIO（Milvus profile） | 去除内置弱默认值；未启用 profile 时不要求凭证；启用后容器启动脚本校验非空 | Etcd / Milvus / MinIO 自身仍不在本轮认证改造范围 |
+| `.env` 生成 | `scripts/generate_env.py` 生成随机强凭证，拒绝覆盖已有文件，不回显密钥 | 生成的 `.env` 仍需妥善保管，不得提交版本库 |
+
+### 7.1 仍不在本轮范围
+
+- **Etcd 认证**：Milvus standalone profile 的 Etcd 未启用认证/TLS，仍依赖内部网络隔离。
+- **TLS / mTLS**：PostgreSQL、Redis、API、MCP、Milvus 未在本轮启用 TLS；生产需在网关/驱动层补齐。
+- **密钥管理与轮换**：未接入 KMS/Vault，没有自动轮换与吊销流程；`.env` 文件本身未加密。
+- **Docker secrets**：Compose 仍通过环境变量传递凭证（容器内可见），生产建议改用 secrets。
+- **网络隔离**：Compose 未定义自定义网络策略/防火墙规则；依赖部署环境网络边界。
+- **审计**：本轮未新增“谁修改了基础设施配置”的审计记录，配置校验失败只写启动错误日志。
+
+## 8. 相关代码
 
 - 令牌签发/验签：[app/mcp/auth.py](../app/mcp/auth.py)
 - 服务端身份校验：[app/mcp/server/guard.py](../app/mcp/server/guard.py)
@@ -100,4 +123,6 @@ X-User-Id（开发态）
 - 审批授权与结果读取：[app/services/workflow_service.py](../app/services/workflow_service.py)
 - 审批恢复信号与跳过判断：[app/agent/runner.py](../app/agent/runner.py)、[app/services/task_dispatch.py](../app/services/task_dispatch.py)、[app/worker/tasks.py](../app/worker/tasks.py)
 - 配置硬化：[app/core/config.py](../app/core/config.py)
+- 配置生成：[scripts/generate_env.py](../scripts/generate_env.py)
+- Compose：[docker-compose.yml](../docker-compose.yml)、[docker-compose.dev.yml](../docker-compose.dev.yml)
 - 工具契约：[docs/mcp-tools.md](mcp-tools.md)

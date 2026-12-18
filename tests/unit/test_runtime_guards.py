@@ -17,8 +17,11 @@ from app.main import create_app
 def build_settings(**overrides: Any) -> Settings:
     base: dict[str, Any] = {
         "_env_file": None,
-        "database_url": "postgresql+asyncpg://u:p@127.0.0.1:15432/db",
-        "redis_url": "redis://127.0.0.1:16379/0",
+        "database_url": (
+            "postgresql+asyncpg://opspilot:TestOnly-Postgres-Password-2026"
+            "@127.0.0.1:15432/db"
+        ),
+        "redis_url": "redis://:TestOnly-Redis-Password-2026@127.0.0.1:16379/0",
         "cache_ttl_seconds": 60,
     }
     base.update(overrides)

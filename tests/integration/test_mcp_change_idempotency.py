@@ -12,6 +12,7 @@ from contextlib import AsyncExitStack
 from typing import Any
 
 import pytest
+from conftest import TEST_MCP_USER_TOKEN_SECRET
 from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 from sqlalchemy import func, select
@@ -22,7 +23,7 @@ from app.db.models.enums import ProjectEnv, RequestStatus, RequestType, TaskStat
 from app.db.models.workflow import Approval, Execution, OpRequest, Task
 from app.db.repositories.workflow import OpRequestRepository
 from app.db.session import Database
-from app.mcp.auth import DEV_USER_TOKEN_SECRET, mint_user_token
+from app.mcp.auth import mint_user_token
 from app.mcp.server import database as mcp_database
 from app.mcp.server.app import mcp
 from app.services.seed_service import seed_all
@@ -31,7 +32,7 @@ pytestmark = pytest.mark.integration
 
 BOB = 2
 PROJ_B = 2
-SECRET = DEV_USER_TOKEN_SECRET
+SECRET = TEST_MCP_USER_TOKEN_SECRET
 
 
 class Caller:

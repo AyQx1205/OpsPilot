@@ -1,90 +1,243 @@
-"""Docker Compose 环境变量解耦验证。
+"""OPS-002 Docker Compose 静态安全回归。
 
-- 仅启动 postgres/redis 时不需要 MCP 用户令牌密钥；
-- 完整应用启动时密钥为空会由应用配置校验拒绝；
-- 不依赖 Docker daemon，只做 compose 配置渲染。
+只做 `docker compose config` 渲染，不启动 daemon 服务、不连接任何真实依赖：
+- 默认 Compose 不发布任何宿主机端口；
+- dev overlay 发布的端口全部只绑定 127.0.0.1；
+- 缺少基础设施密码时渲染失败；
+- 没有弱默认 token/password；
+- 认证健康检查不包含密码字面值（使用认证查询而非端口探测）；
+- 应用服务使用组件配置而不是 DATABASE_URL / REDIS_URL；
+- MinIO profile 不再有 minioadmin 弱默认，且未启用 profile 时不要求其密钥。
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
-from pydantic import ValidationError
-
-from app.core.config import AppEnv, Settings
 
 pytestmark = pytest.mark.integration
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ENV_EXAMPLE = PROJECT_ROOT / ".env.example"
+COMPOSE_FILES = ("docker-compose.yml",)
+DEV_FILE = "docker-compose.dev.yml"
+
+# 渲染测试使用的强凭证（不是任何默认值，只存在于测试进程）
+STRONG_ENV: dict[str, str] = {
+    "ADMIN_TOKEN": "Compose-Test-Admin-Token-2026",
+    "MCP_SERVICE_TOKEN": "Compose-Test-Service-Token-2026",
+    "MCP_USER_TOKEN_SECRET": "Compose-Test-User-Token-Secret-2026",
+    "POSTGRES_PASSWORD": "Compose-Test-Postgres-Password-2026",
+    "REDIS_PASSWORD": "Compose-Test-Redis-Password-2026",
+}
+
+FIVE_CREDENTIALS: tuple[str, ...] = (
+    "ADMIN_TOKEN",
+    "MCP_SERVICE_TOKEN",
+    "MCP_USER_TOKEN_SECRET",
+    "POSTGRES_PASSWORD",
+    "REDIS_PASSWORD",
+)
+
+FORBIDDEN_LITERALS: tuple[str, ...] = (
+    "dev-admin-token",
+    "dev-mcp-token",
+    "dev-mcp-user-secret",
+    "minioadmin",
+    "opspilot:opspilot",
+)
 
 
-def _compose_config(env_file: Path, *, admin_token: str | None) -> dict:
-    env = os.environ.copy()
-    env.pop("MCP_USER_TOKEN_SECRET", None)
-    env.pop("ADMIN_TOKEN", None)
-    if admin_token is not None:
-        env["ADMIN_TOKEN"] = admin_token
-    result = subprocess.run(
-        [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file),
-            "config",
-            "--format",
-            "json",
-        ],
+def _example_keys() -> set[str]:
+    """从 .env.example 提取所有会被 compose 插值的变量名。"""
+    keys: set[str] = set()
+    for line in ENV_EXAMPLE.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            keys.add(stripped.split("=", 1)[0].strip())
+    keys.update({"DATABASE_URL", "REDIS_URL"})
+    return keys
+
+
+def _clean_environment(overrides: dict[str, str]) -> dict[str, str]:
+    keys = _example_keys() | set(overrides)
+    env = {name: value for name, value in os.environ.items() if name not in keys}
+    env.update(overrides)
+    return env
+
+
+def _render(
+    overrides: dict[str, str],
+    *,
+    files: tuple[str, ...] = COMPOSE_FILES,
+    profile: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if shutil.which("docker") is None:
+        pytest.skip("docker CLI 不可用")
+    command = ["docker", "compose", "--env-file", str(ENV_EXAMPLE)]
+    if profile:
+        command += ["--profile", profile]
+    for name in files:
+        command += ["-f", str(PROJECT_ROOT / name)]
+    command += ["config", "--format", "json"]
+    return subprocess.run(
+        command,
         cwd=PROJECT_ROOT,
-        env=env,
+        env=_clean_environment(overrides),
         capture_output=True,
         text=True,
-        timeout=60,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
     )
+
+
+def _rendered(overrides: dict[str, str] | None = None, **kwargs: Any) -> dict[str, Any]:
+    result = _render(STRONG_ENV if overrides is None else overrides, **kwargs)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
 
-def test_infra_services_do_not_require_mcp_secret(tmp_path: Path) -> None:
-    if shutil.which("docker") is None:
-        pytest.skip("docker CLI 不可用")
-    env_file = tmp_path / "empty.env"
-    env_file.write_text("", encoding="utf-8")
+def test_default_compose_publishes_no_host_ports() -> None:
+    rendered = _rendered()
 
-    rendered = _compose_config(env_file, admin_token=None)
+    assert {
+        "postgres",
+        "redis",
+        "migrate",
+        "mcp-server",
+        "api",
+        "worker",
+        "beat",
+    } <= set(rendered["services"])
+    for name, service in rendered["services"].items():
+        assert not service.get("ports"), f"{name} 不应发布宿主机端口"
 
-    assert {"postgres", "redis"} <= set(rendered["services"])
-    assert "MCP_USER_TOKEN_SECRET" not in rendered["services"]["postgres"].get(
-        "environment", {}
+
+def test_dev_overlay_publishes_only_loopback_ports() -> None:
+    rendered = _rendered(
+        files=("docker-compose.yml", DEV_FILE),
+        profile="milvus",
     )
-    assert "MCP_USER_TOKEN_SECRET" not in rendered["services"]["redis"].get(
-        "environment", {}
+
+    expected = {
+        "postgres": (5432, "15432"),
+        "redis": (6379, "16379"),
+        "api": (8000, "8000"),
+        "mcp-server": (8001, "8001"),
+        "milvus": (19530, "19530"),
+    }
+    published_services = {
+        name for name, service in rendered["services"].items() if service.get("ports")
+    }
+    assert published_services == set(expected)
+    for name, (target, published) in expected.items():
+        ports = rendered["services"][name]["ports"]
+        assert len(ports) == 1
+        port = ports[0]
+        assert port["host_ip"] == "127.0.0.1"
+        assert port["target"] == target
+        assert str(port["published"]) == published
+
+
+@pytest.mark.parametrize("missing_key", ["POSTGRES_PASSWORD", "REDIS_PASSWORD"])
+def test_missing_infrastructure_password_fails_render(missing_key: str) -> None:
+    env = dict(STRONG_ENV)
+    env.pop(missing_key)
+
+    result = _render(env)
+
+    assert result.returncode != 0
+    assert missing_key in result.stderr
+
+
+def test_compose_and_env_example_have_no_weak_defaults() -> None:
+    compose_texts = {
+        name: (PROJECT_ROOT / name).read_text(encoding="utf-8")
+        for name in ("docker-compose.yml", DEV_FILE, ".env.example")
+    }
+    for name, text in compose_texts.items():
+        for literal in FORBIDDEN_LITERALS:
+            assert literal not in text, f"{name} 仍包含弱默认值 {literal}"
+        assert not re.search(
+            r"\$\{(?:ADMIN_TOKEN|MCP_SERVICE_TOKEN|MCP_USER_TOKEN_SECRET|"
+            r"POSTGRES_PASSWORD|REDIS_PASSWORD|MINIO_ROOT_PASSWORD):-[^}]+\}",
+            text,
+        ), f"{name} 为凭证设置了默认值"
+
+    example = compose_texts[".env.example"]
+    for key in (*FIVE_CREDENTIALS, "MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"):
+        matches = re.findall(rf"^{key}=(.*)$", example, flags=re.MULTILINE)
+        assert matches, f".env.example 缺少 {key}"
+        assert all(value.strip() == "" for value in matches), f".env.example 的 {key} 不是空占位"
+
+
+def test_authenticated_healthchecks_do_not_contain_password_literal() -> None:
+    pg_password = "Distinctive-Postgres-Password-2026-ABCD"
+    redis_password = "Distinctive-Redis-Password-2026-ABCD"
+    env = {
+        **STRONG_ENV,
+        "POSTGRES_PASSWORD": pg_password,
+        "REDIS_PASSWORD": redis_password,
+    }
+    rendered = _rendered(env)
+
+    pg_healthcheck = " ".join(rendered["services"]["postgres"]["healthcheck"]["test"])
+    assert "psql" in pg_healthcheck
+    assert "SELECT 1" in pg_healthcheck
+    assert "pg_isready" not in pg_healthcheck
+    assert "POSTGRES_PASSWORD" in pg_healthcheck
+    assert pg_password not in pg_healthcheck
+
+    redis_healthcheck = " ".join(rendered["services"]["redis"]["healthcheck"]["test"])
+    assert "redis-cli" in redis_healthcheck
+    assert "REDISCLI_AUTH" in redis_healthcheck
+    assert "PONG" in redis_healthcheck
+    assert "REDIS_PASSWORD" in redis_healthcheck
+    assert redis_password not in redis_healthcheck
+
+
+def test_app_services_use_component_configuration() -> None:
+    rendered = _rendered()
+
+    for name in ("api", "worker", "beat", "mcp-server", "migrate"):
+        env = rendered["services"][name]["environment"]
+        assert env["POSTGRES_HOST"] == "postgres"
+        assert env["POSTGRES_PORT"] == "5432"
+        assert env["REDIS_HOST"] == "redis"
+        assert env["REDIS_PORT"] == "6379"
+        assert env["POSTGRES_PASSWORD"] == STRONG_ENV["POSTGRES_PASSWORD"]
+        assert env["REDIS_PASSWORD"] == STRONG_ENV["REDIS_PASSWORD"]
+        assert "DATABASE_URL" not in env
+        assert "REDIS_URL" not in env
+        assert env["ADMIN_TOKEN"] == STRONG_ENV["ADMIN_TOKEN"]
+        assert env["MCP_SERVICE_TOKEN"] == STRONG_ENV["MCP_SERVICE_TOKEN"]
+        assert env["MCP_USER_TOKEN_SECRET"] == STRONG_ENV["MCP_USER_TOKEN_SECRET"]
+
+
+def test_minio_profile_has_no_weak_defaults_and_is_optional() -> None:
+    default_rendered = _rendered()
+    assert "minio" not in default_rendered["services"]
+
+    # 启用 milvus profile 且不提供 MinIO 密钥时仍可渲染（不要求在未启用时提供），
+    # 但 MinIO 容器启动脚本会在缺少凭证时失败，且配置里没有 minioadmin 弱默认值。
+    rendered = _rendered(profile="milvus")
+    minio = rendered["services"]["minio"]
+    assert minio["environment"]["MINIO_ROOT_USER"] == ""
+    assert minio["environment"]["MINIO_ROOT_PASSWORD"] == ""
+    command_text = " ".join(minio.get("command") or [])
+    assert "MINIO_ROOT_USER" in command_text
+    assert "MINIO_ROOT_PASSWORD" in command_text
+    assert "minioadmin" not in json.dumps(rendered)
+
+    # 该服务不在默认 Compose 的 services 列表中，未启用 profile 不要求其密钥
+    assert "minioadmin" not in (PROJECT_ROOT / "docker-compose.yml").read_text(
+        encoding="utf-8"
     )
-
-
-def test_full_app_renders_empty_secret_and_config_rejects_it(tmp_path: Path) -> None:
-    if shutil.which("docker") is None:
-        pytest.skip("docker CLI 不可用")
-    env_file = tmp_path / "empty.env"
-    env_file.write_text("", encoding="utf-8")
-
-    rendered = _compose_config(env_file, admin_token="strong-admin")
-
-    api_env = rendered["services"]["api"]["environment"]
-    assert api_env["MCP_USER_TOKEN_SECRET"] == ""
-    assert api_env["ADMIN_TOKEN"] == "strong-admin"
-
-    with pytest.raises(ValidationError, match="MCP_USER_TOKEN_SECRET"):
-        Settings(
-            _env_file=None,
-            app_env=AppEnv.DOCKER,
-            admin_token="strong-admin",
-            allow_header_auth=False,
-            mcp_user_token_secret="",
-            database_url="postgresql+asyncpg://opspilot:opspilot@postgres:5432/opspilot",
-            redis_url="redis://redis:6379/0",
-        )

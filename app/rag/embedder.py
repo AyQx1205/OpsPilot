@@ -65,7 +65,7 @@ class OpenAIEmbedder:
         self._client = OpenAIEmbeddings(
             model=settings.embedding_model,
             openai_api_base=settings.openai_base_url,
-            openai_api_key=settings.openai_api_key or "missing",
+            openai_api_key=settings.openai_api_key.get_secret_value() or "missing",
         )
         self.dim = settings.embedding_dim
         self.signature = f"openai-{settings.embedding_model}-{settings.embedding_dim}"
@@ -88,7 +88,7 @@ def vector_collection_name(base: str, embedder: Embedder) -> str:
 
 def build_embedder(settings: Settings) -> Embedder:
     if settings.embedding_mode is EmbeddingMode.OPENAI:
-        if not settings.openai_api_key:
+        if not settings.openai_api_key.get_secret_value():
             logger.warning(
                 "rag.embedding_key_missing_fallback_to_hash",
                 extra={"event": "embedding", "error_code": "OPENAI_API_KEY_MISSING"},

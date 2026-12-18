@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 import pytest
+from conftest import ADMIN_TOKEN
 
 from app.agent.runner import run_task
 from app.core import clock
@@ -301,7 +302,7 @@ def test_member_cache_hit_and_invalidate(seeded_client: Any) -> None:
     assert second.json() == first.json()
 
     seeded = seeded_client.post(
-        "/api/v1/admin/seed", headers={"X-Admin-Token": "dev-admin-token"}
+        "/api/v1/admin/seed", headers={"X-Admin-Token": ADMIN_TOKEN}
     )
     assert seeded.status_code == 200
 

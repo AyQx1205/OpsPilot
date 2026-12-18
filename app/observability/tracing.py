@@ -43,7 +43,9 @@ class Observation:
 def _export_env(settings: Settings) -> None:
     """Langfuse SDK 通过环境变量读取密钥，这里把配置中心的同名项导出。"""
     os.environ.setdefault("LANGFUSE_PUBLIC_KEY", settings.langfuse_public_key)
-    os.environ.setdefault("LANGFUSE_SECRET_KEY", settings.langfuse_secret_key)
+    os.environ.setdefault(
+        "LANGFUSE_SECRET_KEY", settings.langfuse_secret_key.get_secret_value()
+    )
     os.environ.setdefault("LANGFUSE_HOST", settings.langfuse_host)
 
 

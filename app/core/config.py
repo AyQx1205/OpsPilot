@@ -1,7 +1,17 @@
 """统一配置中心。
 
-所有配置项来自环境变量（本地可放在 .env）。必填项缺失时 `get_settings()`
-会抛错并指明变量名，服务直接启动失败，避免带着错误配置跑起来。
+所有配置项来自环境变量（本地可放在 .env）。必填项缺失或凭证太弱时
+`get_settings()` 会抛错并指明变量名，服务直接启动失败，避免带着错误配置跑起来。
+
+连接配置以组件变量为准（POSTGRES_* / REDIS_*），原始密码通过 SQLAlchemy URL /
+percent-encoding 在运行时拼装，避免密码里的 `@ : / ? # %` 破坏连接串。
+`DATABASE_URL` / `REDIS_URL` 仅作为兼容覆盖入口：一旦显式提供则必须以完整
+URL 形式给出，且其中的密码同样要满足强校验（直接 URL 需自行 percent-encode）。
+
+五类凭证（ADMIN_TOKEN / MCP_SERVICE_TOKEN / MCP_USER_TOKEN_SECRET /
+POSTGRES_PASSWORD / REDIS_PASSWORD）在任何环境都强制强校验，没有开发默认值、
+也没有测试环境自动注入的弱令牌。凭证字段使用 `SecretStr`，只有真正建立连接或
+比较身份时才取值，不会进入 repr、异常消息或健康响应。
 """
 
 from __future__ import annotations
@@ -9,13 +19,142 @@ from __future__ import annotations
 import logging
 from enum import StrEnum
 from functools import lru_cache
+from urllib.parse import quote, unquote, urlsplit
 
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL as SQLAlchemyURL
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
-from app.mcp.auth import DEFAULT_TOKEN_TTL_SECONDS, DEV_USER_TOKEN_SECRET
+from app.mcp.auth import DEFAULT_TOKEN_TTL_SECONDS
 
 logger = logging.getLogger(__name__)
+
+# 凭证强度基线：至少 16 位、不等于历史默认值、字符分布不能过低
+MIN_SECRET_LENGTH = 16
+MIN_SECRET_UNIQUE_CHARS = 5
+WEAK_SECRETS: frozenset[str] = frozenset(
+    {
+        "dev-admin-token",
+        "dev-mcp-token",
+        "dev-mcp-user-secret",
+        "opspilot",
+        "minioadmin",
+        "password",
+        "password123",
+        "changeme",
+        "change-me",
+        "secret",
+        "admin",
+        "test",
+        "example",
+        "default",
+        "1234567890",
+    }
+)
+WEAK_SECRET_PREFIXES: tuple[str, ...] = (
+    "dev-",
+    "change-me",
+    "changeme",
+    "example",
+    "sample",
+    "placeholder",
+    "your-",
+)
+
+
+def validate_secret(name: str, value: str) -> str:
+    """强校验一条凭证；错误信息只包含变量名，绝不回显凭证原文。"""
+    if not value or not value.strip():
+        raise ValueError(
+            f"{name} 缺失：必须设置至少 {MIN_SECRET_LENGTH} 位的随机凭证"
+        )
+    if value != value.strip():
+        raise ValueError(f"{name} 不能包含首尾空白")
+    lowered = value.lower()
+    if lowered in WEAK_SECRETS or lowered.startswith(WEAK_SECRET_PREFIXES):
+        raise ValueError(f"{name} 使用了已废弃的弱默认值，必须更换为随机凭证")
+    if len(value) < MIN_SECRET_LENGTH:
+        raise ValueError(
+            f"{name} 强度不足：至少需要 {MIN_SECRET_LENGTH} 位随机凭证"
+        )
+    if len(set(value)) < MIN_SECRET_UNIQUE_CHARS or lowered.isdigit():
+        raise ValueError(f"{name} 强度不足：字符分布过于简单")
+    return value
+
+
+def _require_non_empty(name: str, value: str) -> str:
+    if not value or not value.strip():
+        raise ValueError(f"{name} 不能为空")
+    return value
+
+
+def validate_database_url_override(value: str) -> str:
+    """校验兼容入口 DATABASE_URL：驱动、必要字段与密码强度。"""
+    try:
+        url = make_url(value)
+    except ArgumentError as exc:
+        raise ValueError("DATABASE_URL 格式无效；密码必须自行 percent-encode") from exc
+    if url.drivername != "postgresql+asyncpg":
+        raise ValueError("DATABASE_URL 必须使用 postgresql+asyncpg:// 驱动")
+    if not url.username or not url.password:
+        raise ValueError("DATABASE_URL 必须包含用户名与密码")
+    if not url.host or not url.database:
+        raise ValueError("DATABASE_URL 必须包含主机与数据库名")
+    validate_secret("DATABASE_URL 中的密码", url.password)
+    return value
+
+
+def validate_redis_url_override(value: str) -> str:
+    """校验兼容入口 REDIS_URL：协议、主机端口与密码强度。"""
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("REDIS_URL 格式无效；密码必须自行 percent-encode") from exc
+    if parts.scheme not in {"redis", "rediss"}:
+        raise ValueError("REDIS_URL 必须以 redis:// 或 rediss:// 开头")
+    if not parts.hostname or not port:
+        raise ValueError("REDIS_URL 必须包含主机与端口")
+    validate_secret("REDIS_URL 中的密码", unquote(parts.password or ""))
+    return value
+
+
+def render_database_uri(database_url: str, *, drivername: str) -> str:
+    """解析 SQLAlchemy URL 并按 libpq URI 规则重新 percent-encode。
+
+    SQLAlchemy 自己的 `render_as_string` 把空格与 `+` 当作安全字符保留，
+    libpq（psycopg）的 URI 解析会拒绝未编码的空格。这里统一解码后重新编码，
+    使 psycopg DSN、显式 URL 覆盖与组件配置得到同一种规范形式。
+    """
+    url = make_url(database_url)
+    userinfo = ""
+    if url.username is not None:
+        userinfo = quote(url.username, safe="")
+        if url.password is not None:
+            userinfo += ":" + quote(url.password, safe="")
+        userinfo += "@"
+    host = url.host or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{url.port}" if url.port is not None else ""
+    database = quote(url.database or "", safe="")
+    query = ""
+    if url.query:
+        pairs = [
+            f"{quote(str(key), safe='')}={quote(str(item), safe='')}"
+            for key, value in url.query.items()
+            for item in (value if isinstance(value, (list, tuple)) else [value])
+        ]
+        query = "?" + "&".join(pairs)
+    return f"{drivername}://{userinfo}{host}{port}/{database}{query}"
 
 
 class AppEnv(StrEnum):
@@ -61,27 +200,40 @@ class Settings(BaseSettings):
     log_json: bool = True
 
     # ------------------------------ PostgreSQL ------------------------------
-    database_url: str
+    # 组件配置是主入口；原始密码只在建立连接时拼装
+    postgres_host: str = "127.0.0.1"
+    postgres_port: int = Field(default=5432, ge=1, le=65535)
+    postgres_user: str = "opspilot"
+    postgres_password: SecretStr = Field(default=SecretStr(""))
+    postgres_db: str = "opspilot"
+    # 兼容覆盖入口：显式 URL 优先于组件配置，密码必须自行 percent-encode
+    database_url: SecretStr | None = None
     db_echo: bool = False
     db_pool_size: int = Field(default=5, ge=1, le=50)
     db_max_overflow: int = Field(default=5, ge=0, le=50)
     db_connect_timeout: float = Field(default=5.0, gt=0)
 
     # ------------------------------ Redis ------------------------------
-    redis_url: str
+    redis_host: str = "127.0.0.1"
+    redis_port: int = Field(default=6379, ge=1, le=65535)
+    redis_db: int = Field(default=0, ge=0, le=15)
+    redis_username: str = ""
+    redis_password: SecretStr = Field(default=SecretStr(""))
+    # 兼容覆盖入口：显式 URL 优先于组件配置，密码必须自行 percent-encode
+    redis_url: SecretStr | None = None
     redis_key_prefix: str = "opspilot"
     cache_ttl_seconds: int = Field(default=60, ge=0)
 
     # ------------------------------ 安全 ------------------------------
-    # 无可用默认值：本地/容器必须显式配置；测试环境由下方校验器注入固定值
-    admin_token: str = ""
+    # 无可用默认值：任何环境都必须显式配置强凭证
+    admin_token: SecretStr = Field(default=SecretStr(""))
     # 是否接受可信请求头 X-User-Id（开发态简化方案）；docker 环境必须显式声明
     allow_header_auth: bool = True
 
     # ------------------------------ LLM ------------------------------
     llm_mode: LLMMode = LLMMode.RULE
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_api_key: str = ""
+    openai_api_key: SecretStr = Field(default=SecretStr(""))
     openai_model: str = "gpt-4o-mini"
     llm_timeout_seconds: float = Field(default=30.0, gt=0)
 
@@ -98,18 +250,18 @@ class Settings(BaseSettings):
 
     # ------------------------------ MCP ------------------------------
     mcp_server_url: str = "http://127.0.0.1:8001/mcp"
-    # 服务身份：只证明调用方是 OpsPilot 主应用/Worker
-    mcp_service_token: str = "dev-mcp-token"
+    # 服务身份：只证明调用方是 OpsPilot 主应用/Worker；无默认值
+    mcp_service_token: SecretStr = Field(default=SecretStr(""))
     mcp_timeout_seconds: float = Field(default=10.0, gt=0)
-    # 用户身份：主应用签发短时 HMAC 令牌，MCP Server 独立验签
-    mcp_user_token_secret: str = DEV_USER_TOKEN_SECRET
+    # 用户身份：主应用签发短时 HMAC 令牌，MCP Server 独立验签；无默认值
+    mcp_user_token_secret: SecretStr = Field(default=SecretStr(""))
     mcp_user_token_ttl_seconds: int = Field(
         default=DEFAULT_TOKEN_TTL_SECONDS, ge=30, le=3600
     )
 
     # ------------------------------ Langfuse ------------------------------
     langfuse_public_key: str = ""
-    langfuse_secret_key: str = ""
+    langfuse_secret_key: SecretStr = Field(default=SecretStr(""))
     langfuse_host: str = "https://cloud.langfuse.com"
 
     # ------------------------------ 策略与审批 ------------------------------
@@ -134,27 +286,67 @@ class Settings(BaseSettings):
     project_cache_ttl_seconds: int = Field(default=60, ge=0)
 
     @model_validator(mode="after")
-    def _harden_security(self) -> Settings:
-        """测试环境注入固定令牌；docker 环境禁止隐式启用默认令牌与裸头身份。"""
-        if self.app_env is AppEnv.TEST and not self.admin_token:
-            # 仅测试环境提供确定性令牌，避免每个用例重复传参
-            self.admin_token = "dev-admin-token"
-        if self.app_env is not AppEnv.DOCKER:
-            return self
-        if not self.admin_token or self.admin_token == "dev-admin-token":
-            raise ValueError("docker 环境必须显式设置非默认的 ADMIN_TOKEN")
-        if (
-            not self.mcp_user_token_secret
-            or self.mcp_user_token_secret == DEV_USER_TOKEN_SECRET
+    def _validate_credentials(self) -> Settings:
+        """统一强校验五类凭证；docker 环境额外要求显式声明裸头身份开关。"""
+        errors: list[str] = []
+
+        for name, secret in (
+            ("ADMIN_TOKEN", self.admin_token),
+            ("MCP_SERVICE_TOKEN", self.mcp_service_token),
+            ("MCP_USER_TOKEN_SECRET", self.mcp_user_token_secret),
         ):
-            raise ValueError(
-                "docker 环境必须显式设置非默认的 MCP_USER_TOKEN_SECRET"
-            )
-        if "allow_header_auth" not in self.model_fields_set:
-            raise ValueError(
+            try:
+                validate_secret(name, secret.get_secret_value())
+            except ValueError as exc:
+                errors.append(str(exc))
+
+        database_override = self._database_url_override()
+        if database_override:
+            try:
+                validate_database_url_override(database_override)
+            except ValueError as exc:
+                errors.append(str(exc))
+        else:
+            try:
+                validate_secret(
+                    "POSTGRES_PASSWORD", self.postgres_password.get_secret_value()
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
+            for name, value in (
+                ("POSTGRES_HOST", self.postgres_host),
+                ("POSTGRES_USER", self.postgres_user),
+                ("POSTGRES_DB", self.postgres_db),
+            ):
+                try:
+                    _require_non_empty(name, value)
+                except ValueError as exc:
+                    errors.append(str(exc))
+
+        redis_override = self._redis_url_override()
+        if redis_override:
+            try:
+                validate_redis_url_override(redis_override)
+            except ValueError as exc:
+                errors.append(str(exc))
+        else:
+            try:
+                validate_secret("REDIS_PASSWORD", self.redis_password.get_secret_value())
+            except ValueError as exc:
+                errors.append(str(exc))
+            try:
+                _require_non_empty("REDIS_HOST", self.redis_host)
+            except ValueError as exc:
+                errors.append(str(exc))
+
+        if self.app_env is AppEnv.DOCKER and "allow_header_auth" not in self.model_fields_set:
+            errors.append(
                 "docker 环境必须显式声明 ALLOW_HEADER_AUTH=true/false，禁止依赖默认值"
             )
-        if self.allow_header_auth:
+
+        if errors:
+            raise ValueError("凭证/配置校验失败：" + "；".join(errors))
+        if self.app_env is AppEnv.DOCKER and self.allow_header_auth:
             # 演示用途必须显式开启；生产部署应关闭并接入真实鉴权
             logger.warning(
                 "security.header_auth_enabled",
@@ -177,24 +369,55 @@ class Settings(BaseSettings):
         prefix = "/" + value.strip().strip("/")
         return prefix
 
-    @field_validator("database_url")
-    @classmethod
-    def _require_asyncpg_driver(cls, value: str) -> str:
-        if not value.startswith("postgresql+asyncpg://"):
-            raise ValueError("DATABASE_URL 必须使用 postgresql+asyncpg:// 驱动")
-        return value
+    def _database_url_override(self) -> str:
+        if self.database_url is None:
+            return ""
+        value = self.database_url.get_secret_value()
+        return value if value.strip() else ""
 
-    @field_validator("redis_url")
-    @classmethod
-    def _require_redis_scheme(cls, value: str) -> str:
-        if not value.startswith(("redis://", "rediss://")):
-            raise ValueError("REDIS_URL 必须以 redis:// 或 rediss:// 开头")
-        return value
+    def _redis_url_override(self) -> str:
+        if self.redis_url is None:
+            return ""
+        value = self.redis_url.get_secret_value()
+        return value if value.strip() else ""
+
+    @property
+    def sqlalchemy_database_url(self) -> str:
+        """实际连接 URL：显式 URL 优先，否则用组件与原始密码拼装（自动 percent-encode）。"""
+        override = self._database_url_override()
+        if override:
+            return override
+        return SQLAlchemyURL.create(
+            drivername="postgresql+asyncpg",
+            username=self.postgres_user,
+            password=self.postgres_password.get_secret_value(),
+            host=self.postgres_host,
+            port=self.postgres_port,
+            database=self.postgres_db,
+        ).render_as_string(hide_password=False)
+
+    @property
+    def redis_connection_url(self) -> str:
+        """实际连接 URL：显式 URL 优先，否则用组件与原始密码拼装（自动 percent-encode）。"""
+        override = self._redis_url_override()
+        if override:
+            return override
+        password = quote(self.redis_password.get_secret_value(), safe="")
+        username = quote(self.redis_username, safe="") if self.redis_username else ""
+        userinfo = f"{username}:{password}@" if username else f":{password}@"
+        return f"redis://{userinfo}{self.redis_host}:{self.redis_port}/{self.redis_db}"
+
+    @property
+    def psycopg_database_url(self) -> str:
+        """LangGraph checkpointer 用的 psycopg DSN；组件方式同样按 URI 规则 percent-encode。"""
+        return render_database_uri(self.sqlalchemy_database_url, drivername="postgresql")
 
     @property
     def langfuse_enabled(self) -> bool:
         """三个关键配置齐全才启用 Trace，缺省时降级为 Noop。"""
-        return bool(self.langfuse_public_key and self.langfuse_secret_key)
+        return bool(
+            self.langfuse_public_key and self.langfuse_secret_key.get_secret_value()
+        )
 
     @property
     def is_test(self) -> bool:

@@ -82,10 +82,10 @@ class MCPToolClient:
         resolved = settings or get_settings()
         return cls(
             url=resolved.mcp_server_url,
-            token=resolved.mcp_service_token,
+            token=resolved.mcp_service_token.get_secret_value(),
             timeout=resolved.mcp_timeout_seconds,
             user_id=user_id,
-            user_token_secret=resolved.mcp_user_token_secret,
+            user_token_secret=resolved.mcp_user_token_secret.get_secret_value(),
             user_token_ttl_seconds=resolved.mcp_user_token_ttl_seconds,
         )
 

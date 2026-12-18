@@ -266,7 +266,9 @@ Worker: run_workflow
 ### 8.1 本地启动顺序
 
 ```powershell
-docker compose up -d postgres redis                       # 宿主端口 15432 / 16379
+# 先运行 python scripts/generate_env.py 生成带强凭证的 .env
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
+# dev overlay 只把 15432 / 16379 等端口发布到 127.0.0.1
 .\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe scripts\seed_demo.py
 .\.venv\Scripts\python.exe scripts\ingest_kb.py
@@ -282,11 +284,17 @@ docker compose up -d postgres redis                       # 宿主端口 15432 /
 ### 8.2 容器部署
 
 ```powershell
-docker compose up -d --build
+docker compose up -d --build                              # 默认安全 Compose：不发布任何宿主机端口
 docker compose exec api python -m alembic upgrade head
 docker compose exec api python scripts/seed_demo.py
 docker compose exec api python scripts/ingest_kb.py       # BM25/Milvus 索引与 worker 共享 appdata 卷
-docker compose --profile milvus up -d                     # 可选 standalone Milvus
+docker compose --profile milvus up -d                     # 可选 standalone Milvus（需 MINIO_ROOT_* 强凭证）
+```
+
+本地开发需要从宿主机访问端口时使用 dev overlay：
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 ```
 
 镜像内已包含 `alembic.ini`、`migrations/`、`scripts/`、`knowledge/`，因此上面的命令可直接在容器内执行；
@@ -296,25 +304,30 @@ docker compose --profile milvus up -d                     # 可选 standalone Mi
 
 | 变量 | 说明 | 默认/注意 |
 |---|---|---|
-| `DATABASE_URL` / `REDIS_URL` | 必填 | 必须是 `postgresql+asyncpg://` / `redis://` |
+| `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_USER` / `POSTGRES_DB` | PostgreSQL 组件配置 | 主入口；密码为 `POSTGRES_PASSWORD`（必填强值） |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_DB` / `REDIS_USERNAME` | Redis 组件配置 | 主入口；密码为 `REDIS_PASSWORD`（必填强值），缓存/锁/Celery 共用 |
+| `DATABASE_URL` / `REDIS_URL` | 兼容覆盖入口 | 显式给出时优先；密码必须自行 percent-encode 且通过强校验 |
+| `ADMIN_TOKEN` / `MCP_SERVICE_TOKEN` / `MCP_USER_TOKEN_SECRET` | 五类凭证中的三类 | 任何环境都必须为非默认强值（≥16 位随机） |
+| `POSTGRES_PASSWORD` / `REDIS_PASSWORD` | 五类凭证中的两类 | 原始密码可含特殊字符，组件变量由程序自动编码 |
 | `TASK_TRIGGER` | `inline` / `celery` | 默认 inline；compose 内为 celery |
 | `APPROVAL_SCAN_SECONDS` | beat 扫描间隔 | 默认 300，最小 30 |
 | `BUSINESS_TIMEZONE` | 变更窗口时区 | 默认 `Asia/Shanghai`（需要 `tzdata`） |
-| `MCP_SERVER_URL` / `MCP_SERVICE_TOKEN` | MCP 端点与令牌 | 两个进程必须一致 |
+| `MCP_SERVER_URL` / `MCP_SERVICE_TOKEN` | MCP 端点与令牌 | 两个进程必须一致；无默认值 |
 | `LANGFUSE_*` | 观测 | 留空即降级 |
 | `LLM_MODE` / `EMBEDDING_MODE` | `rule|openai` / `hash|openai` | 测试与评测固定 `rule`+`hash` |
 
 ### 8.4 运行注意事项
 
-1. **端口**：Postgres 15432、Redis 16379、API 8000、MCP 8001；本机若已占用需改 `.env`。
-2. **迁移**：`alembic upgrade head` 必须在新库/新容器上先执行；`alembic check` 可校验模型与迁移是否漂移。
-3. **索引**：`ingest_kb.py` 幂等，但 Milvus Lite 是**单进程文件锁**——API 与脚本同时跑时，脚本侧 RAG 会降级（日志 `rag.vector_store_unavailable`），不影响审批与执行。
-4. **重复演示**：资源会累计占用 `proj-a` 配额；配额耗尽后申请会被 `QUOTA_EXCEEDED` 拒绝，需要 `docker compose down -v` 重建。
-5. **变更窗口**：部署业务在工作日 10:00–18:00 之外、以及每月最后一个工作日会被拒绝，这是预期行为而非故障。
-6. **Windows 事件循环**：psycopg 异步要求 SelectorEventLoop。`app/__init__.py` 在导入时切策略；uvicorn 自建 Proactor 循环时由
+1. **端口**：默认 Compose 不发布任何宿主机端口；dev overlay 只把 Postgres 15432、Redis 16379、API 8000、MCP 8001、Milvus 19530 发布到 `127.0.0.1`；本机若已占用需改 `.env`（尤其 `POSTGRES_PORT` / `REDIS_PORT` / `API_PORT` / `MCP_PORT`）。
+2. **凭证迁移**：旧 `.env` 的弱默认值会被新校验拒绝；`pgdata` 已初始化卷不会跟随 `POSTGRES_PASSWORD` 变更，需在库内改密或备份后重建。详见 README「从旧环境迁移」。
+3. **迁移**：`alembic upgrade head` 必须在新库/新容器上先执行；`alembic check` 可校验模型与迁移是否漂移。
+4. **索引**：`ingest_kb.py` 幂等，但 Milvus Lite 是**单进程文件锁**——API 与脚本同时跑时，脚本侧 RAG 会降级（日志 `rag.vector_store_unavailable`），不影响审批与执行。
+5. **重复演示**：资源会累计占用 `proj-a` 配额；配额耗尽后申请会被 `QUOTA_EXCEEDED` 拒绝，需要备份后重建数据卷（此操作会清空数据，先确认备份）。
+6. **变更窗口**：部署业务在工作日 10:00–18:00 之外、以及每月最后一个工作日会被拒绝，这是预期行为而非故障。
+7. **Windows 事件循环**：psycopg 异步要求 SelectorEventLoop。`app/__init__.py` 在导入时切策略；uvicorn 自建 Proactor 循环时由
    `app/core/compat.py::run_with_compatible_loop` 把工作流放到独立 Selector 循环执行。
-7. **Celery on Windows**：worker 必须 `--pool=solo`；Linux/Docker 可用 prefork（compose 用 `-c 2`）。
-8. **日志**：JSON 结构化日志，`request_id`/`task_id` 通过 contextvar 注入；MCP 与 worker 各自独立日志流。
+8. **Celery on Windows**：worker 必须 `--pool=solo`；Linux/Docker 可用 prefork（compose 用 `-c 2`）。
+9. **日志**：JSON 结构化日志，`request_id`/`task_id` 通过 contextvar 注入；MCP 与 worker 各自独立日志流。
 
 ---
 

@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote, urlsplit
 
 import asyncpg
 import pytest
@@ -18,6 +19,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
+from sqlalchemy.engine import make_url
 
 from app.core.config import AppEnv, Settings
 from app.db.models.enums import (
@@ -29,7 +31,7 @@ from app.db.models.enums import (
 )
 from app.db.models.workflow import Approval, OpRequest, Task
 from app.main import create_app
-from app.mcp.auth import DEV_USER_TOKEN_SECRET, mint_user_token
+from app.mcp.auth import mint_user_token
 from app.mcp.client.manager import MCPError
 from app.mcp.server.app import mcp
 
@@ -40,11 +42,38 @@ MIGRATIONS_DIR = PROJECT_ROOT / "migrations"
 # milvus-lite 在进程退出时会向已关闭的日志流写日志，屏蔽其回溯噪音
 logging.raiseExceptions = False
 
+# 测试专用的强凭证（与生产默认无关）：五类凭证在测试环境同样强校验，
+# 不再有 "dev-admin-token" / "dev-mcp-*" 之类自动注入的弱令牌。
+TEST_POSTGRES_PASSWORD = os.getenv("TEST_POSTGRES_PASSWORD", "OpsPilot-Test-Postgres-Password-2026")
+TEST_REDIS_PASSWORD = os.getenv("TEST_REDIS_PASSWORD", "OpsPilot-Test-Redis-Password-2026")
+TEST_ADMIN_TOKEN = os.getenv("TEST_ADMIN_TOKEN", "OpsPilot-Test-Admin-Token-2026")
+TEST_MCP_SERVICE_TOKEN = "OpsPilot-Test-MCP-Service-Token-2026"
+TEST_MCP_USER_TOKEN_SECRET = "OpsPilot-Test-MCP-User-Token-Secret-2026"
+ADMIN_TOKEN = TEST_ADMIN_TOKEN
+
 BASE_DATABASE_URL = os.getenv(
-    "TEST_DATABASE_URL", "postgresql+asyncpg://opspilot:opspilot@127.0.0.1:15432/opspilot"
+    "TEST_DATABASE_URL",
+    "postgresql+asyncpg://opspilot:"
+    f"{quote(TEST_POSTGRES_PASSWORD, safe='')}@127.0.0.1:15432/opspilot",
 )
-TEST_REDIS_URL = os.getenv("TEST_REDIS_URL", "redis://127.0.0.1:16379/0")
-ADMIN_TOKEN = "dev-admin-token"
+TEST_REDIS_URL = os.getenv(
+    "TEST_REDIS_URL",
+    f"redis://:{quote(TEST_REDIS_PASSWORD, safe='')}@127.0.0.1:16379/0",
+)
+
+# 代码内部仍有少量 get_settings() 调用（例如 MCP 工具验签）；让测试进程的环境变量
+# 覆盖工作区 .env 中的旧配置，保证这些调用也拿到强凭证并指向测试服务。
+os.environ.update(
+    {
+        "ADMIN_TOKEN": TEST_ADMIN_TOKEN,
+        "MCP_SERVICE_TOKEN": TEST_MCP_SERVICE_TOKEN,
+        "MCP_USER_TOKEN_SECRET": TEST_MCP_USER_TOKEN_SECRET,
+        "POSTGRES_PASSWORD": TEST_POSTGRES_PASSWORD,
+        "REDIS_PASSWORD": TEST_REDIS_PASSWORD,
+        "DATABASE_URL": BASE_DATABASE_URL,
+        "REDIS_URL": TEST_REDIS_URL,
+    }
+)
 
 ALL_TABLES = (
     "audit_logs",
@@ -108,12 +137,29 @@ def database_url() -> str:
 
 @pytest.fixture
 def settings(database_url: str) -> Settings:
-    """构造测试配置：不读 .env，显式指定连接串与独立 Redis key 前缀。"""
+    """构造测试配置：不读 .env，显式提供组件配置与强凭证（与测试服务一致）。"""
+    parsed = make_url(database_url)
+    redis_parts = urlsplit(TEST_REDIS_URL)
+    redis_db = int((redis_parts.path or "/0").strip("/") or "0")
     return Settings(
         _env_file=None,
         app_env=AppEnv.TEST,
-        database_url=database_url,
-        redis_url=TEST_REDIS_URL,
+        admin_token=TEST_ADMIN_TOKEN,
+        mcp_service_token=TEST_MCP_SERVICE_TOKEN,
+        mcp_user_token_secret=TEST_MCP_USER_TOKEN_SECRET,
+        postgres_host=parsed.host or "127.0.0.1",
+        postgres_port=parsed.port or 5432,
+        postgres_user=parsed.username or "opspilot",
+        postgres_password=parsed.password or "",
+        postgres_db=parsed.database or "opspilot",
+        redis_host=redis_parts.hostname or "127.0.0.1",
+        redis_port=redis_parts.port or 6379,
+        redis_db=redis_db,
+        redis_username=redis_parts.username or "",
+        redis_password=unquote(redis_parts.password or ""),
+        # 显式传入空覆盖入口，避免进程环境里的 DATABASE_URL / REDIS_URL 抢占组件配置
+        database_url="",
+        redis_url="",
         redis_key_prefix="opspilot-test",
         db_pool_size=2,
         db_max_overflow=0,
@@ -200,7 +246,7 @@ class McpCaller:
             arguments = {
                 **arguments,
                 "actor_token": mint_user_token(
-                    actor, tool=name, secret=DEV_USER_TOKEN_SECRET
+                    actor, tool=name, secret=TEST_MCP_USER_TOKEN_SECRET
                 ),
             }
         assert self._session is not None

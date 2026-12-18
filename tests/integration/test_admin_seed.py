@@ -4,11 +4,11 @@ import asyncio
 
 import asyncpg
 import pytest
+from conftest import ADMIN_TOKEN
 from fastapi.testclient import TestClient
 
 pytestmark = pytest.mark.integration
 
-ADMIN_TOKEN = "dev-admin-token"
 USER_HEADERS = {"X-User-Id": "1"}
 
 

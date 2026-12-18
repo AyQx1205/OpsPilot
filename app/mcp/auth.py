@@ -33,9 +33,6 @@ MAX_TOKEN_TTL_SECONDS = 3600
 # 允许的签发时间偏差（处理调用方与 MCP 节点之间的轻微时钟漂移）
 CLOCK_SKEW_SECONDS = 5
 
-# 开发/测试默认密钥；docker 环境由配置校验强制要求非默认值
-DEV_USER_TOKEN_SECRET = "dev-mcp-user-secret"
-
 _REQUIRED_CLAIMS = ("sub", "tool", "iat", "exp", "jti", "aud", "iss")
 
 

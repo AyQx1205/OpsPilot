@@ -60,7 +60,10 @@ def create_http_app(settings: Settings | None = None) -> Any:
     """构造带令牌校验的 ASGI 应用（FastMCP 的 streamable-http 应用 + 中间件）。"""
     resolved = settings or get_settings()
     app: Any = mcp.streamable_http_app()
-    app.add_middleware(ServiceTokenMiddleware, expected_token=resolved.mcp_service_token)
+    app.add_middleware(
+        ServiceTokenMiddleware,
+        expected_token=resolved.mcp_service_token.get_secret_value(),
+    )
     return app
 
 

@@ -14,17 +14,25 @@ from contextlib import asynccontextmanager
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from app.core.config import Settings
+from app.core.config import Settings, render_database_uri
 
 
 def psycopg_dsn(database_url: str) -> str:
-    """把 SQLAlchemy 的 asyncpg URL 转成 psycopg 可用的 DSN。"""
-    return database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+    """把 SQLAlchemy 的 asyncpg URL 转成 psycopg 可用的 DSN。
+
+    通过解析后重新 percent-encode 保证空格、`+`、`@` 等字符都不会破坏 URI；
+    libpq 会按 URI 规则解码回原始密码。
+    """
+    if not database_url.startswith("postgresql+asyncpg://"):
+        raise ValueError("需要 postgresql+asyncpg:// 形式的 SQLAlchemy URL")
+    return render_database_uri(database_url, drivername="postgresql")
 
 
 @asynccontextmanager
 async def postgres_checkpointer(settings: Settings) -> AsyncIterator[AsyncPostgresSaver]:
     """每个任务一个 checkpointer 生命周期，避免跨事件循环复用连接。"""
-    async with AsyncPostgresSaver.from_conn_string(psycopg_dsn(settings.database_url)) as saver:
+    async with AsyncPostgresSaver.from_conn_string(
+        settings.psycopg_database_url
+    ) as saver:
         await saver.setup()
         yield saver

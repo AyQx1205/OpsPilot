@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Annotated
 
 import pytest
+from conftest import ADMIN_TOKEN
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
@@ -108,6 +109,6 @@ def test_admin_token_guard(app: FastAPI, client: TestClient) -> None:
     assert client.post("/_test/admin").status_code == 403
     assert client.post("/_test/admin", headers={"X-Admin-Token": "wrong"}).status_code == 403
 
-    ok = client.post("/_test/admin", headers={"X-Admin-Token": "dev-admin-token"})
+    ok = client.post("/_test/admin", headers={"X-Admin-Token": ADMIN_TOKEN})
     assert ok.status_code == 200
     assert ok.json() == {"ok": True}

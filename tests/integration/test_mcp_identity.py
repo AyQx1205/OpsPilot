@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from conftest import TEST_MCP_USER_TOKEN_SECRET
 from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 from sqlalchemy import func, select
@@ -24,7 +25,6 @@ from app.db.models.workflow import Task
 from app.db.session import Database
 from app.mcp import auth
 from app.mcp.auth import (
-    DEV_USER_TOKEN_SECRET,
     TOKEN_AUDIENCE,
     TOKEN_ISSUER,
     TOKEN_VERSION,
@@ -38,7 +38,7 @@ pytestmark = pytest.mark.integration
 
 ALICE, BOB = 1, 2
 PROJ_A = 1
-SECRET = DEV_USER_TOKEN_SECRET
+SECRET = TEST_MCP_USER_TOKEN_SECRET
 
 RESOURCE_PAYLOAD = {
     "resource_type": "vm",

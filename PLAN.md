@@ -983,3 +983,53 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 3. **失效投递的日志依赖监控**：伪造/重复投递现在只写 WARNING（`worker.run_skipped` / `dispatch.*_skipped`）。若无日志告警，安全事件不会主动通知。
 4. **任务 ID 非法的消息仍抛 `BadRequestError`**：worker 会尝试 `mark_task_failed`（任务不存在时为 no-op）后重新抛出；这类消息无法定位任务，未纳入 `SkippableDelivery`，避免把真正的参数错误静默吞掉。
 5. **`docs/technical-guide.md` 仍是旧恢复协议描述**：该文件不在本任务允许修改范围内，留待 Codex 决定是否同批更新。
+
+## 20. OPS-002 Docker Compose 与基础设施安全加固（2026-12-18）
+
+### 20.1 实现范围
+
+1. **配置组件化与强校验**
+   - `Settings` 新增 PostgreSQL/Redis 组件字段（`POSTGRES_HOST/PORT/USER/PASSWORD/DB`、`REDIS_HOST/PORT/DB/USERNAME/PASSWORD`），`DATABASE_URL` / `REDIS_URL` 仅作为兼容覆盖入口。
+   - 原始密码通过 SQLAlchemy URL（PostgreSQL）/ `urllib.parse.quote`（Redis）在运行时拼装；psycopg DSN 由 `render_database_uri()` 重新 percent-encode（空格的编码、`+` 等都不会破坏 libpq URI）。
+   - 五类凭证（ADMIN、MCP_SERVICE、MCP_USER、Postgres、Redis）在 local/test/docker 全部强制强校验：至少 16 位、非历史默认值、字符分布不能过低；删除 `dev-admin-token` 测试环境自动注入、`dev-mcp-token`、`dev-mcp-user-secret`、`DEV_USER_TOKEN_SECRET`。
+   - 凭证/密钥字段使用 `SecretStr`，只在连接或身份校验边界取值；错误信息只报告变量名，不回显凭证。
+2. **Compose 与基础设施**
+   - 默认 `docker-compose.yml` 不发布任何宿主机端口；新增 `docker-compose.dev.yml`，所有发布端口只绑定 `127.0.0.1`。
+   - Redis 强制 `requirepass`，命令与健康检查通过容器变量使用同一个 `REDIS_PASSWORD`，不出现密码字面值；应用 `RedisClient`、Celery broker/backend 复用组件拼装的认证 URL。
+   - PostgreSQL 使用强密码；健康检查改为 `psql` + `SELECT 1` 的真实认证查询（不再使用 `pg_isready` 端口探测）。
+   - 应用服务改用组件配置（不再注入 `DATABASE_URL`/`REDIS_URL`）；MinIO 去除 `minioadmin` 弱默认值，未启用 milvus profile 时不要求其密钥，启用后容器启动脚本校验非空。
+   - 新增 `scripts/generate_env.py`：从 `.env.example` 生成随机强凭证，拒绝覆盖已有文件，不输出密钥；`.env.example` 不含任何可直接使用的密钥。
+   - 更新 `scripts/demo.ps1`：移除 `dev-admin-token` 默认值，改从 `$env:ADMIN_TOKEN` 读取，缺失时报错。
+
+### 20.2 修改文件
+
+| 类型 | 文件 |
+|---|---|
+| 配置/生产代码 | `app/core/config.py`、`app/core/redis.py`、`app/db/session.py`、`app/db/checkpoint.py`、`app/worker/celery_app.py`、`app/api/deps.py`、`app/mcp/auth.py`、`app/mcp/server/app.py`、`app/mcp/server/guard.py`、`app/mcp/client/manager.py`、`app/agent/llm/factory.py`、`app/agent/llm/openai_compat.py`、`app/rag/embedder.py`、`app/observability/tracing.py`、`migrations/env.py`、`scripts/demo.ps1` |
+| 基础设施 | `docker-compose.yml`、`docker-compose.dev.yml`（新）、`.env.example`、`scripts/generate_env.py`（新） |
+| 新增测试 | `tests/unit/test_infra_config.py`、`tests/integration/test_infrastructure_auth.py`、重写 `tests/integration/test_compose_env.py` |
+| 更新测试 | `tests/unit/test_config.py`（重写）、`tests/conftest.py`（测试强凭证/认证服务）、以及因 `DEV_USER_TOKEN_SECRET`/弱 URL/弱 admin token 被删除而机械适配的现有测试（`test_observability`、`test_runner_retriever`、`test_runtime_guards`、`test_task_dispatch`、`test_admin_seed`、`test_health`、`test_redis_celery`、`test_mcp_*`、`test_audit_trail`、`test_authz_regressions`、`test_workflow_concurrency`、`test_rag_*`、`test_retrieval`、`test_data_integrity`、`test_migration_business_unique`、`test_mcp_protocol`） |
+| 文档 | `README.md`、`docs/security-boundary.md`、`docs/technical-guide.md`、`PLAN.md` |
+
+### 20.3 实际测试结果（2026-12-18）
+
+测试环境：临时 PostgreSQL 18 集群（`127.0.0.1:15432`，`scram-sha-256` 强密码认证）+ 本机 Redis 7.2.5 上的临时 ACL 用户（强密码，测试后删除）；仅使用 `opspilot_test` 测试库与 `opspilot-test:*` key 前缀，未触碰工作区 `.env` 与开发库数据。
+
+| 命令/范围 | 结果 |
+|---|---|
+| `pytest tests/unit -q` | **239 passed** |
+| `pytest tests/integration -q`（排除两个迁移 DDL 文件） | **178 passed**（含新增认证集成测试 8 项、Compose 静态测试 8 项） |
+| `pytest tests/integration/test_infrastructure_auth.py -q` | **8 passed** |
+| `pytest tests/integration/test_compose_env.py -q` | **8 passed** |
+| `ruff check app tests scripts migrations` | All checks passed |
+| `mypy app scripts/generate_env.py` | Success（106 source files） |
+
+说明：本轮沙箱的 pytest `tmp_path` 需要提升命令权限才能写入；上述测试是在允许临时目录写入的运行方式下取得的结果，未放宽任何配置校验。
+
+### 20.4 未执行项与风险
+
+1. **两个迁移 DDL 测试未执行**：`tests/integration/test_data_integrity.py::test_migration_roundtrip_adds_member_index` 与 `tests/integration/test_migration_business_unique.py` 使用 `CREATE/DROP DATABASE`，在本沙箱的临时 PostgreSQL 上 `DROP DATABASE` 会卡在 `ProcSignalBarrier`（与 OPS-001 记录相同，属环境问题，非本次改动）。未运行，需在 Docker 提供的 PostgreSQL 上复跑。
+2. **真实 Compose 启动未验证**：仅执行了 `docker compose config` 静态渲染；本会话 Docker Desktop 引擎不可用，未启动任何容器、未触碰任何数据卷。
+3. **Etcd/TLS 仍在范围外**：Milvus profile 的 Etcd 无认证，PostgreSQL/Redis/API/MCP 未启用 TLS；未接入 KMS/Vault、自动轮换与 Docker secrets。
+4. **旧环境迁移需人工确认**：已有 `pgdata` 卷不会随 `POSTGRES_PASSWORD` 变更（需库内改密或备份后重建）；旧 `.env` 需重新生成/替换。
+5. **测试文件适配超出原清单**：因删除 `DEV_USER_TOKEN_SECRET` 与统一强校验，现有测试中的弱凭证字面量与 SecretStr 调用点被迫机械修改，未放松任何断言；需 Codex 在 Review 中确认这些适配。

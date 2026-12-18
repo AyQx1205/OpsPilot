@@ -25,7 +25,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = PROJECT_ROOT / "alembic.ini"
 MIGRATIONS_DIR = PROJECT_ROOT / "migrations"
 BASE_DATABASE_URL = os.getenv(
-    "TEST_DATABASE_URL", "postgresql+asyncpg://opspilot:opspilot@127.0.0.1:15432/opspilot"
+    "TEST_DATABASE_URL",
+    "postgresql+asyncpg://opspilot:TestOnly-Postgres-Password-2026@127.0.0.1:15432/opspilot",
 )
 PREVIOUS_REVISION = "4f8a2c1d9e70"
 INDEX_NAME = "uq_op_request_task_type_payload"
@@ -73,7 +74,7 @@ def _settings(url: str) -> Settings:
         _env_file=None,
         app_env=AppEnv.TEST,
         database_url=url,
-        redis_url="redis://127.0.0.1:16379/0",
+        redis_url="redis://:TestOnly-Redis-Password-2026@127.0.0.1:16379/0",
         redis_key_prefix="opspilot-migration-test",
         db_pool_size=2,
         db_max_overflow=0,
