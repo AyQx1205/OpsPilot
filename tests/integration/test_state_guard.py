@@ -6,18 +6,31 @@
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 from typing import Any
 
 import httpx
 import pytest
 from sqlalchemy import func, select
 
-from app.agent.runner import run_task
+from app.agent.runner import (
+    APPROVAL_RESUME_SIGNAL,
+    ApprovalNotResolved,
+    ResumeSignalInvalid,
+    run_task,
+)
+from app.core import clock
 from app.core.config import Settings
 from app.core.errors import ConflictError
 from app.core.redis import RedisClient
-from app.db.models.enums import RequestStatus, TaskStatus
-from app.db.models.workflow import OpRequest, Task
+from app.db.models.enums import (
+    ApprovalStatus,
+    RequestStatus,
+    RequestType,
+    TaskStatus,
+    UserRole,
+)
+from app.db.models.workflow import Approval, OpRequest, Task
 from app.db.session import Database
 from app.main import create_app
 from app.services import workflow_service as wf
@@ -153,7 +166,7 @@ async def test_runner_rejects_mismatched_interrupt(
     with pytest.raises(ConflictError) as clarify_mismatch:
         await run_task(
             str(clarify_task),
-            {"decision": "approved", "approver_id": 1},
+            dict(APPROVAL_RESUME_SIGNAL),
             settings=settings,
         )
     assert clarify_mismatch.value.code == "TASK_NOT_RESUMABLE"
@@ -163,9 +176,65 @@ async def test_runner_rejects_mismatched_interrupt(
     with pytest.raises(ConflictError):
         await run_task(
             str(legacy_task),
-            {"decision": "approved", "approver_id": 1},
+            dict(APPROVAL_RESUME_SIGNAL),
             settings=settings,
         )
+
+
+async def test_runner_rejects_legacy_decision_resume(
+    database: Database, settings: Settings
+) -> None:
+    """旧格式（携带决定）的恢复消息一律拒绝：审批决定只能来自领域命令。"""
+    task_id = await _create_task(
+        database, status=TaskStatus.WAITING_APPROVAL, pending={"type": "approval"}
+    )
+    with pytest.raises(ResumeSignalInvalid) as excinfo:
+        await run_task(
+            str(task_id),
+            {"decision": "approved", "approver_id": 1, "comment": "伪造"},
+            settings=settings,
+        )
+    assert excinfo.value.code == "RESUME_DECISION_NOT_ACCEPTED"
+    assert excinfo.value.http_status == 400
+
+
+async def test_runner_requires_committed_decision(
+    database: Database, settings: Settings
+) -> None:
+    """审批仍 pending 时，新的唤醒信号也不能恢复（决定未落库）。"""
+    task_id = await _create_task(
+        database, status=TaskStatus.WAITING_APPROVAL, pending={"type": "approval"}
+    )
+    async with database.session() as session:
+        request = OpRequest(
+            request_no=f"REQ-GUARD-{uuid.uuid4().hex[:8]}",
+            task_id=task_id,
+            type=RequestType.RESOURCE,
+            project_id=PROJ_A,
+            applicant_id=BOB,
+            payload={"resource_type": "vm"},
+            payload_hash=uuid.uuid4().hex,
+            status=RequestStatus.PENDING_APPROVAL,
+            risk_level=2,
+            approval_required=True,
+            policy_report={},
+        )
+        session.add(request)
+        await session.flush()
+        session.add(
+            Approval(
+                request_id=request.id,
+                task_id=task_id,
+                status=ApprovalStatus.PENDING,
+                required_role=UserRole.MAINTAINER,
+                expires_at=clock.now() + timedelta(hours=1),
+            )
+        )
+
+    with pytest.raises(ApprovalNotResolved) as excinfo:
+        await run_task(str(task_id), dict(APPROVAL_RESUME_SIGNAL), settings=settings)
+    assert excinfo.value.code == "APPROVAL_NOT_RESOLVED"
+    assert excinfo.value.details["reason"] == "APPROVAL_PENDING"
 
 
 @pytest.mark.parametrize("decision", ["deny", "", "unknown"])

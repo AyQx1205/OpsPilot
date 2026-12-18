@@ -71,11 +71,33 @@ X-User-Id（开发态）
   - 审计记录保证可追溯。
 - 生产若需要严格一次性令牌，应引入 `jti` 拒绝名单（Redis/数据库）并接受重试语义变化；本轮明确不做。
 
-## 6. 相关代码
+## 6. 审批决定的授权边界（OPS-001）
+
+审批不是"谁能投递消息谁就能批准"，授权只在领域层成立：
+
+| 层 | 当前实现 | 性质 |
+|---|---|---|
+| 审批写入口 | `workflow_service.record_approval_decision`（唯一） | 同一事务内完成授权、整单迁移与审计 |
+| 授权校验 | 审批人存在且启用 → 项目成员 → 满足该任务最高 `required_role` → `approved` 禁止自审批 | 不依赖 API 层预检 |
+| 重复/过期 | 必须仍为 `pending`，重复处理 409；过期 409，仍需走超时服务 | 不改变既有语义 |
+| 系统超时 | `expire_approvals`（脚本 / Celery beat） | 唯一不经人工命令的迁移路径 |
+| 队列消息 | `{"approval_resume": true}` | **只唤醒，不授权**；携带决定内容的旧格式一律拒绝 |
+| 图节点 | `approve` 恢复后只读取 `get_task_approval_resolution` | 不写审批单，不重复写审批审计 |
+
+安全性质：
+
+- 能向 Redis/Celery 投递消息的一方无法批准或拒绝审批：消息里没有任何审批内容，worker 只按数据库已有结果恢复。
+- 伪造、重复、迟到或与任务当前状态不匹配的恢复信号被安全忽略（结构化告警 + 确认消息），等待中的任务不会被改成 `failed`，也不会产生执行副作用。
+- 审批状态不一致（pending 与终态混合、不同终态混合、申请单已漂移）时 fail-closed：拒绝恢复，不擅自修正数据。
+- `approver_id`/`comment`/`decided_at` 全部来自数据库；系统超时的审批人为 `NULL`，不从消息伪造用户 ID。
+
+## 7. 相关代码
 
 - 令牌签发/验签：[app/mcp/auth.py](../app/mcp/auth.py)
 - 服务端身份校验：[app/mcp/server/guard.py](../app/mcp/server/guard.py)
 - 客户端身份注入：[app/mcp/client/manager.py](../app/mcp/client/manager.py)
 - 任务身份来源：[app/agent/runner.py](../app/agent/runner.py)
+- 审批授权与结果读取：[app/services/workflow_service.py](../app/services/workflow_service.py)
+- 审批恢复信号与跳过判断：[app/agent/runner.py](../app/agent/runner.py)、[app/services/task_dispatch.py](../app/services/task_dispatch.py)、[app/worker/tasks.py](../app/worker/tasks.py)
 - 配置硬化：[app/core/config.py](../app/core/config.py)
 - 工具契约：[docs/mcp-tools.md](mcp-tools.md)

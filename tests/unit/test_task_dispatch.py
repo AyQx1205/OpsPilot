@@ -77,7 +77,10 @@ def test_inline_trigger_schedules_background_task() -> None:
     assert len(background.tasks) == 1
 
 
-def test_celery_trigger_delivers_to_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_celery_trigger_delivers_wakeup_signal_without_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审批恢复消息只携带固定唤醒信号，不得出现任何审批内容。"""
     calls: list[tuple[str, dict[str, Any] | None]] = []
 
     class FakeTask:
@@ -92,13 +95,31 @@ def test_celery_trigger_delivers_to_worker(monkeypatch: pytest.MonkeyPatch) -> N
 
     background = BackgroundTasks()
     settings = settings_with(task_trigger=TaskTrigger.CELERY)
-    assert enqueue_resume("task-2", "approved", 1, "ok", settings, background) == "celery"
+    assert enqueue_resume("task-2", settings, background) == "celery"
     assert enqueue_run("task-3", settings, background) == "celery"
     assert calls == [
-        ("task-2", {"decision": "approved", "approver_id": 1, "comment": "ok"}),
+        ("task-2", {"approval_resume": True}),
         ("task-3", None),
     ]
+    resume_value = calls[0][1] or {}
+    assert set(resume_value) == {"approval_resume"}
+    assert resume_value["approval_resume"] is True
+    assert not {"decision", "approver_id", "comment", "decided_at"} & set(resume_value)
     assert len(background.tasks) == 0
+
+
+def test_inline_trigger_schedules_wakeup_without_decision() -> None:
+    """inline 触发同样只传任务号与配置，不传任何审批决定。"""
+    from app.services.task_dispatch import enqueue_resume
+
+    background = BackgroundTasks()
+    settings = settings_with(task_trigger=TaskTrigger.INLINE)
+    assert enqueue_resume("task-5", settings, background) == "inline"
+    assert len(background.tasks) == 1
+    scheduled = background.tasks[0]
+    assert scheduled.args[0] == "task-5"
+    assert scheduled.args[1] is settings
+    assert "decision" not in "".join(str(arg) for arg in scheduled.args)
 
 
 def test_broker_unavailable_raises_503(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,7 +197,7 @@ async def test_inline_handlers_skip_failure_on_task_lock(
     settings = settings_with()
 
     await task_dispatch.run_inline("task-lock-1", settings)
-    await task_dispatch.resume_inline("task-lock-2", "approved", 1, "ok", settings)
+    await task_dispatch.resume_inline("task-lock-2", settings)
     await task_dispatch.clarify_inline("task-lock-3", {"project_id": 1}, settings)
 
     assert marked == []
@@ -199,8 +220,35 @@ async def test_inline_resume_failure_marks_task_failed(
     monkeypatch.setattr(task_dispatch, "run_with_compatible_loop", fake_run)
     monkeypatch.setattr(task_dispatch, "mark_task_failed", fake_mark)
 
-    await task_dispatch.resume_inline("task-fail-1", "approved", 1, "ok", settings_with())
+    await task_dispatch.resume_inline("task-fail-1", settings_with())
 
     assert len(marked) == 1
     assert marked[0][1] == "task-fail-1"
     assert marked[0][2] == "RESUME_ERROR"
+
+
+@pytest.mark.asyncio
+async def test_inline_handlers_skip_ignorable_deliveries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """失效/重复/伪造投递只告警跳过，不得写 failed。"""
+    from app.agent.runner import TaskNotResumable
+    from app.services import task_dispatch
+
+    marked: list[tuple[Any, ...]] = []
+
+    async def fake_run(*_: Any, **__: Any) -> None:
+        raise TaskNotResumable("任务已完成", code="TASK_NOT_RESUMABLE")
+
+    async def fake_mark(*args: Any) -> None:
+        marked.append(args)
+
+    monkeypatch.setattr(task_dispatch, "run_with_compatible_loop", fake_run)
+    monkeypatch.setattr(task_dispatch, "mark_task_failed", fake_mark)
+    settings = settings_with()
+
+    await task_dispatch.run_inline("task-skip-1", settings)
+    await task_dispatch.resume_inline("task-skip-2", settings)
+    await task_dispatch.clarify_inline("task-skip-3", {"project_id": 1}, settings)
+
+    assert marked == []

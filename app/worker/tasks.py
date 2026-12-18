@@ -10,7 +10,7 @@ import asyncio
 import logging
 from typing import Any
 
-from app.agent.runner import run_task
+from app.agent.runner import APPROVAL_RESUME_SIGNAL, SkippableDelivery, run_task
 from app.core.config import Settings, get_settings
 from app.core.errors import ConflictError
 from app.core.logging import configure_logging
@@ -38,6 +38,18 @@ def _is_task_locked(exc: BaseException) -> bool:
     return isinstance(exc, ConflictError) and exc.code == "TASK_LOCKED"
 
 
+def _skipped_summary(task_id: str, reason: str) -> dict[str, Any]:
+    """可安全忽略的投递：正常确认消息，任务与审批状态保持不变。"""
+    return {
+        "task_id": task_id,
+        "status": "skipped",
+        "skipped": True,
+        "reason": reason,
+        "interrupted": False,
+        "request_nos": [],
+    }
+
+
 @celery_app.task(
     bind=True,
     name="app.worker.tasks.run_workflow",
@@ -51,24 +63,35 @@ def run_workflow(
     settings = _settings()
     try:
         result = asyncio.run(run_task(task_id, resume_value, settings=settings))
+    except SkippableDelivery as exc:
+        # 重复/迟到/伪造/尚未落库的投递：只告警并确认消息，绝不把等待中的任务判失败
+        logger.warning(
+            "worker.run_skipped",
+            extra={"event": "task", "task_id": task_id, "error_code": exc.code},
+        )
+        return _skipped_summary(task_id, exc.code)
     except Exception as exc:
+        if _is_task_locked(exc):
+            logger.warning(
+                "worker.run_locked", extra={"event": "task", "task_id": task_id}
+            )
+            return _skipped_summary(task_id, "TASK_LOCKED")
         logger.exception("worker.run_failed", extra={"event": "task", "task_id": task_id})
-        if not _is_task_locked(exc):
-            resume = resume_value is not None
-            try:
-                asyncio.run(
-                    mark_task_failed(
-                        settings,
-                        task_id,
-                        "RESUME_ERROR" if resume else "WORKFLOW_ERROR",
-                        "工作流恢复失败" if resume else "工作流执行异常",
-                    )
+        resume = resume_value is not None
+        try:
+            asyncio.run(
+                mark_task_failed(
+                    settings,
+                    task_id,
+                    "RESUME_ERROR" if resume else "WORKFLOW_ERROR",
+                    "工作流恢复失败" if resume else "工作流执行异常",
                 )
-            except Exception:
-                logger.exception(
-                    "worker.mark_failed_error",
-                    extra={"event": "task", "task_id": task_id},
-                )
+            )
+        except Exception:
+            logger.exception(
+                "worker.mark_failed_error",
+                extra={"event": "task", "task_id": task_id},
+            )
         raise
     summary = {
         "task_id": task_id,
@@ -86,10 +109,8 @@ def expire_approvals() -> dict[str, Any]:
     settings = _settings()
     expired = asyncio.run(_expire(settings))
     for item in expired:
-        run_workflow.delay(
-            str(item["task_id"]),
-            {"decision": "timeout", "approver_id": 0, "comment": "审批超时未处理"},
-        )
+        # 超时结果已经在 `expire_approvals` 里落库，这里只发唤醒信号
+        run_workflow.delay(str(item["task_id"]), dict(APPROVAL_RESUME_SIGNAL))
     logger.info(
         "worker.expire_approvals",
         extra={"event": "approval", "status": len(expired)},

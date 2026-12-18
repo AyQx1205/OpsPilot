@@ -157,14 +157,13 @@ async def test_approve_and_expire_only_one_wins(
 
     async def decide() -> dict[str, Any]:
         async with database.session() as session:
-            return await wf.decide_task(
+            return await wf.record_approval_decision(
                 session,
-                task_id=task_id,
-                decision="approved",
+                approval_id=approval_id,
                 approver_id=ALICE,
+                decision="approved",
                 comment="同意",
                 now=now,
-                expected_approval_id=approval_id,
             )
 
     async def expire() -> list[dict[str, Any]]:
@@ -275,14 +274,13 @@ async def test_create_change_request_creates_pending_approval(
         assert approval.required_role is UserRole.MAINTAINER
         assert approval.expires_at > clock.now()
 
-        result = await wf.decide_task(
+        result = await wf.record_approval_decision(
             session,
-            task_id=task_id,
-            decision="approved",
+            approval_id=approval.id,
             approver_id=ALICE,
+            decision="approved",
             comment="同意",
             now=clock.now(),
-            expected_approval_id=approval.id,
         )
         await session.refresh(change)
         await session.refresh(approval)

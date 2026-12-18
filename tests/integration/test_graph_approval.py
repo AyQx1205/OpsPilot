@@ -2,6 +2,8 @@
 
 使用真实数据库（种子数据）+ 真实策略引擎 + 内存 MCP 会话（工具逻辑与生产一致），
 并把可注入时钟固定在常规变更窗口内，保证用例与运行时间无关。
+
+审批决定一律通过领域命令写入数据库，恢复只发固定唤醒信号——队列不携带决定。
 """
 
 from __future__ import annotations
@@ -15,12 +17,13 @@ from zoneinfo import ZoneInfo
 import asyncpg
 import pytest
 
-from app.agent.runner import pending_interrupt, run_task
+from app.agent.runner import APPROVAL_RESUME_SIGNAL, pending_interrupt, run_task
 from app.core import clock
 from app.core.clock import FrozenClock
 from app.core.errors import ConflictError
 from app.db.models.enums import TaskStatus
 from app.db.models.workflow import Task
+from app.db.repositories.workflow import ApprovalRepository
 from app.db.session import Database
 from app.mcp.server import database as mcp_database
 from app.services import workflow_service as wf
@@ -93,6 +96,39 @@ async def fetch(dsn: str, sql: str, *args: Any) -> list[Any]:
         await conn.close()
 
 
+async def decide(
+    settings: Any,
+    task_id: str,
+    *,
+    decision: str = "approved",
+    approver_id: int = ALICE,
+    comment: str = "同意",
+) -> dict[str, Any]:
+    """以授权审批人的身份通过领域命令写库（不经过 HTTP）。"""
+    database = Database(settings)
+    try:
+        async with database.session() as session:
+            approvals = list(
+                await ApprovalRepository(session).list_by_task(uuid.UUID(task_id))
+            )
+            assert approvals, "任务没有审批单"
+            return await wf.record_approval_decision(
+                session,
+                approval_id=approvals[0].id,
+                approver_id=approver_id,
+                decision=decision,
+                comment=comment,
+                now=wf.business_now(settings),
+            )
+    finally:
+        await database.dispose()
+
+
+def wake_signal() -> dict[str, Any]:
+    """恢复消息只表示"决定已落库，请恢复"。"""
+    return dict(APPROVAL_RESUME_SIGNAL)
+
+
 async def test_resource_request_requires_approval_then_executes(
     env: Any, settings: Any, db_dsn: str, mcp_caller: Any
 ) -> None:
@@ -123,11 +159,9 @@ async def test_resource_request_requires_approval_then_executes(
         )
         assert await fetchval(db_dsn, "select count(*) from executions") == 0
 
+        await decide(settings, task_id, approver_id=ALICE, comment="同意")
         second = await run_task(
-            task_id,
-            {"decision": "approved", "approver_id": ALICE, "comment": "同意"},
-            settings=settings,
-            tool_client=caller,
+            task_id, wake_signal(), settings=settings, tool_client=caller
         )
         assert second["status"] == "succeeded"
         assert second["verified"] is True
@@ -189,20 +223,16 @@ async def test_resume_twice_executes_only_once(
     )
     async with mcp_caller() as caller:
         await run_task(task_id, settings=settings, tool_client=caller)
+        await decide(settings, task_id, approver_id=ALICE, comment="同意")
         first = await run_task(
-            task_id,
-            {"decision": "approved", "approver_id": ALICE, "comment": "同意"},
-            settings=settings,
-            tool_client=caller,
+            task_id, wake_signal(), settings=settings, tool_client=caller
         )
         assert first["status"] == "succeeded"
 
+        # 重复恢复：任务已终态，信号被安全忽略，不产生第二次执行
         with pytest.raises(ConflictError):
             await run_task(
-                task_id,
-                {"decision": "approved", "approver_id": ALICE, "comment": "重复"},
-                settings=settings,
-                tool_client=caller,
+                task_id, wake_signal(), settings=settings, tool_client=caller
             )
         assert await fetchval(db_dsn, "select count(*) from executions") == 1
         assert await fetchval(
@@ -255,11 +285,9 @@ async def test_rejected_approval_stops_execution(
         assert interrupt is not None and interrupt["type"] == "approval"
         assert interrupt["risk_level"] == 2
 
+        await decide(settings, task_id, decision="rejected", approver_id=BOB, comment="不允许")
         second = await run_task(
-            task_id,
-            {"decision": "rejected", "approver_id": BOB, "comment": "不允许"},
-            settings=settings,
-            tool_client=caller,
+            task_id, wake_signal(), settings=settings, tool_client=caller
         )
 
     assert second["status"] == "failed"
@@ -295,11 +323,9 @@ async def test_permission_request_executes_after_approval(
         interrupt = pending_interrupt(first)
         assert interrupt is not None and interrupt["type"] == "approval"
 
+        await decide(settings, task_id, approver_id=BOB, comment="同意")
         second = await run_task(
-            task_id,
-            {"decision": "approved", "approver_id": BOB, "comment": "同意"},
-            settings=settings,
-            tool_client=caller,
+            task_id, wake_signal(), settings=settings, tool_client=caller
         )
 
     assert second["status"] == "succeeded"
@@ -337,11 +363,9 @@ async def test_staging_deploy_executes_inside_window(
         interrupt = pending_interrupt(first)
         assert interrupt is not None and interrupt["type"] == "approval"
 
+        await decide(settings, task_id, approver_id=ALICE, comment="同意")
         second = await run_task(
-            task_id,
-            {"decision": "approved", "approver_id": ALICE, "comment": "同意"},
-            settings=settings,
-            tool_client=caller,
+            task_id, wake_signal(), settings=settings, tool_client=caller
         )
 
     assert second["status"] == "succeeded"
@@ -370,7 +394,8 @@ async def test_expired_approval_ends_as_timeout(
 
         conn = await asyncpg.connect(db_dsn)
         try:
-            past = datetime.now(UTC) - timedelta(hours=1)
+            # 与冻结时钟保持一致：用被测业务时间而不是真实时间，避免用例随运行日期漂移
+            past = clock.now().astimezone(UTC) - timedelta(hours=1)
             await conn.execute(
                 "update approvals set expires_at = $1 where task_id = $2",
                 past,
@@ -391,10 +416,7 @@ async def test_expired_approval_ends_as_timeout(
         )
 
         second = await run_task(
-            task_id,
-            {"decision": "timeout", "approver_id": 0, "comment": "审批超时"},
-            settings=settings,
-            tool_client=caller,
+            task_id, wake_signal(), settings=settings, tool_client=caller
         )
 
     assert second["status"] == "failed"

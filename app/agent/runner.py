@@ -22,7 +22,6 @@ from langgraph.types import Command
 from app.agent.graph import build_graph
 from app.agent.llm import build_llm_client
 from app.agent.state import OpsState
-from app.core import clock
 from app.core.config import Settings, get_settings
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.core.redis import RedisClient
@@ -33,6 +32,7 @@ from app.db.session import Database
 from app.mcp.client.manager import MCPToolClient
 from app.observability.tracing import build_observation, trace_metadata
 from app.rag.retriever import HybridRetriever
+from app.services import workflow_service as wf
 from app.services.lock_service import optional_task_lock
 from app.services.task_service import apply_graph_result, extract_interrupt
 
@@ -82,19 +82,83 @@ def reset_shared_retriever() -> None:
         retriever.close()
 
 
+# 审批恢复只允许固定唤醒信号：决定本身必须已经由领域命令写入数据库
+APPROVAL_RESUME_KEY = "approval_resume"
+APPROVAL_RESUME_SIGNAL: dict[str, Any] = {APPROVAL_RESUME_KEY: True}
+# 旧格式（携带决定内容）的字段：出现即拒绝，避免"队列即授权"的兼容后门
+LEGACY_APPROVAL_FIELDS: frozenset[str] = frozenset(
+    {"decision", "approver_id", "comment", "decided_at"}
+)
+
+
+class SkippableDelivery(Exception):
+    """可安全忽略的失效投递：确认消息、记录告警，但不得改变任务与审批状态。
+
+    具体原因由子类的 `code` 表达；`task_dispatch` / `worker` 只对这个标记基类
+    做跳过处理，其余异常仍按真正的执行失败收尾。
+    """
+
+    code: str = "DELIVERY_SKIPPED"
+
+
+class TaskNotFound(SkippableDelivery, NotFoundError):
+    """消息里的任务不存在（已删除或投递串号）。"""
+
+
+class TaskAlreadyStarted(SkippableDelivery, ConflictError):
+    """重复的初始投递：任务已离开 queued/running，不能再从头发起。"""
+
+
+class TaskNotResumable(SkippableDelivery, ConflictError):
+    """恢复与任务当前状态/待恢复中断类型不匹配（重复或迟到的恢复）。"""
+
+
+class ResumeSignalInvalid(SkippableDelivery, BadRequestError):
+    """恢复信号格式非法（含已废弃的携带决定的旧格式）。"""
+
+
+class ApprovalNotResolved(SkippableDelivery, ConflictError):
+    """数据库里还没有完整、一致的审批决定，不能恢复审批节点。"""
+
+
 # 恢复入参键 -> (任务必须处于的状态, 待恢复中断类型)
 RESUME_EXPECTATIONS: dict[str, tuple[TaskStatus, str]] = {
-    "decision": (TaskStatus.WAITING_APPROVAL, "approval"),
+    APPROVAL_RESUME_KEY: (TaskStatus.WAITING_APPROVAL, "approval"),
     "values": (TaskStatus.WAITING_INPUT, "clarify"),
 }
 
 
 def _resume_expectation(resume_value: dict[str, Any]) -> tuple[TaskStatus, str]:
-    """根据恢复入参判断本次恢复应处于的中断，未知入参直接拒绝。"""
-    for key, expectation in RESUME_EXPECTATIONS.items():
-        if key in resume_value:
-            return expectation
-    raise BadRequestError("恢复参数必须包含 decision 或 values")
+    """校验恢复信号形状并返回它应恢复的中断；任何多余/旧格式字段都拒绝。"""
+    if not isinstance(resume_value, dict) or not resume_value:
+        raise ResumeSignalInvalid(
+            "恢复参数必须是非空对象",
+            code="RESUME_SIGNAL_INVALID",
+        )
+    if APPROVAL_RESUME_KEY in resume_value:
+        # 审批恢复信号必须是固定、唯一的标记：不允许夹带决定内容
+        if resume_value != APPROVAL_RESUME_SIGNAL:
+            raise ResumeSignalInvalid(
+                "审批恢复信号只允许 {\"approval_resume\": true}，不得携带审批决定",
+                code="RESUME_SIGNAL_INVALID",
+            )
+        return RESUME_EXPECTATIONS[APPROVAL_RESUME_KEY]
+    if "values" in resume_value:
+        if set(resume_value) != {"values"}:
+            raise ResumeSignalInvalid(
+                "澄清恢复信号只允许 {\"values\": {...}}，不得携带其他字段",
+                code="RESUME_SIGNAL_INVALID",
+            )
+        return RESUME_EXPECTATIONS["values"]
+    if LEGACY_APPROVAL_FIELDS & set(resume_value):
+        raise ResumeSignalInvalid(
+            "审批决定必须通过领域命令写入数据库；旧格式恢复消息已不再被接受",
+            code="RESUME_DECISION_NOT_ACCEPTED",
+        )
+    raise ResumeSignalInvalid(
+        "恢复参数必须包含 approval_resume 或 values",
+        code="RESUME_SIGNAL_INVALID",
+    )
 
 
 def build_initial_state(task: Task) -> OpsState:
@@ -136,18 +200,20 @@ async def run_task(
         async with database.session() as session:
             task = await session.get(Task, task_uuid)
             if task is None:
-                raise NotFoundError(f"任务 {task_id} 不存在")
+                raise TaskNotFound(f"任务 {task_id} 不存在", code="TASK_NOT_FOUND")
             if resume_value is None:
                 if task.status not in (TaskStatus.QUEUED, TaskStatus.RUNNING):
-                    raise BadRequestError(
-                        f"任务 {task_id} 当前状态为 {task.status}，不能重新执行"
+                    raise TaskAlreadyStarted(
+                        f"任务 {task_id} 当前状态为 {task.status}，不能重新执行",
+                        code="TASK_ALREADY_STARTED",
+                        details={"status": task.status.value},
                     )
             else:
                 # 恢复必须与"当前状态 + 待恢复中断类型"同时匹配，防止用错动作恢复
                 expected_status, expected_type = _resume_expectation(resume_value)
                 pending_type = str((task.pending or {}).get("type") or "")
                 if task.status is not expected_status or pending_type != expected_type:
-                    raise ConflictError(
+                    raise TaskNotResumable(
                         f"任务 {task_id} 当前状态为 {task.status.value}，"
                         f"待恢复中断为 {pending_type or '无'}，不能按 {expected_type} 恢复",
                         code="TASK_NOT_RESUMABLE",
@@ -157,6 +223,17 @@ async def run_task(
                             "expected_type": expected_type,
                         },
                     )
+                if expected_type == "approval":
+                    # 把信号交给图之前先确认数据库里已有完整、一致的审批决定
+                    resolution, reason = await wf.resolve_task_approvals(
+                        session, task_id=task_uuid
+                    )
+                    if resolution is None:
+                        raise ApprovalNotResolved(
+                            f"审批决定尚未完整落库（{reason}），不能恢复工作流",
+                            code="APPROVAL_NOT_RESOLVED",
+                            details={"reason": reason},
+                        )
             initial = build_initial_state(task)
     finally:
         await database.dispose()
@@ -205,7 +282,12 @@ async def run_task(
                     session_factory=graph_database.session_factory,
                     settings=resolved,
                 )
-                result = dict(await graph.ainvoke(payload, config))
+                try:
+                    result = dict(await graph.ainvoke(payload, config))
+                except wf.ApprovalResolutionUnavailable as exc:
+                    # 图内的审批节点同样是 fail-closed：决定缺失/不一致时不继续执行，
+                    # 交给调用方按"可忽略投递"处理，而不是把等待中的任务判为失败
+                    raise ApprovalNotResolved(exc.message, code=exc.code) from exc
             async with graph_database.session() as session:
                 await apply_graph_result(session, task_id=task_uuid, result=result)
     finally:
@@ -239,23 +321,7 @@ async def resume_with_clarification(
 
 
 async def resume_with_approval(
-    task_id: str,
-    decision: str,
-    *,
-    approver_id: int,
-    comment: str = "",
-    settings: Settings | None = None,
+    task_id: str, *, settings: Settings | None = None
 ) -> dict[str, Any]:
-    """审批决策后恢复工作流。"""
-    if decision not in {"approved", "rejected", "timeout"}:
-        raise BadRequestError(f"非法审批决策：{decision}")
-    return await run_task(
-        task_id,
-        {
-            "decision": decision,
-            "approver_id": approver_id,
-            "comment": comment,
-            "decided_at": clock.now().isoformat(),
-        },
-        settings=settings,
-    )
+    """审批决定已落库后恢复工作流：只发固定唤醒信号，不携带任何决定内容。"""
+    return await run_task(task_id, dict(APPROVAL_RESUME_SIGNAL), settings=settings)

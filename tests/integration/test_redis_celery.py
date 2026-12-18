@@ -207,7 +207,8 @@ async def test_expire_approvals_task_marks_expired_and_resumes(
         try:
             await conn.execute(
                 "update approvals set expires_at = $1 where task_id = $2",
-                datetime.now(UTC) - timedelta(hours=2),
+                # 用冻结的业务时间而非真实时间，避免用例随运行日期漂移
+                clock.now().astimezone(UTC) - timedelta(hours=2),
                 uuid.UUID(task_id),
             )
         finally:

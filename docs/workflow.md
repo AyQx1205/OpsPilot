@@ -138,7 +138,7 @@ class OpsState(TypedDict, total=False):
 | 6 | `gather` | drafts + project_id | tool_context（`asyncio.gather` 并行 MCP 只读调用） | 单个查询失败 → 标记 `degraded=true`；关键查询（配额/成员）失败 → finalize(failed) |
 | 7 | `decide` | drafts + tool_context + knowledge | policy（decision/risk/violations/cited_chunks）。取项目事实与重复申请后调用 `app/services/policy_engine.py` | 规则内部异常 → deny（fail-closed，`POLICY_ENGINE_ERROR`） |
 | 8 | `request` | drafts + policy | request_ids、request_nos、approval_ids。写 `op_requests`/`approvals`/`audit_logs` | 同任务同内容复用已有单据（幂等）；DB 失败 → 整体回滚 |
-| 9 | `approve` | approval_ids | `interrupt({"type":"approval", ...})` → 恢复后以 CAS 写决策 | 重复决策 → `APPROVAL_STATE_CONFLICT`；超时由脚本/beat 置 expired 后 resume `{"decision":"timeout"}` |
+| 9 | `approve` | approval_ids | `interrupt({"type":"approval", ...})` → 恢复后**只读**数据库中的审批结果（`get_task_approval_resolution`） | 决定未落库/状态不一致 → 不执行、恢复信号被安全跳过（`APPROVAL_NOT_RESOLVED`）；超时由脚本/beat 置 expired 后发唤醒信号 |
 | 10 | `execute` | execution_plan + approval | step_results（逐工具执行、幂等、最多重试 1 次） | 单步失败即停止；失败步写 `executions.status=failed` |
 | 11 | `verify` | step_results | MCP 回读校验（query_resource / check_permission / query_deployment） | 回读失败 → `verified=False`，不回滚已执行操作 |
 | 12 | `finalize` | 全部 | tasks.status/result、审计、Langfuse 收尾、final_answer | 自身失败只记日志，不回滚已执行操作 |
@@ -197,22 +197,24 @@ g.add_edge("finalize", END)
 | 中断类型 | 触发节点 | payload | 恢复入口 |
 |---|---|---|---|
 | `clarify` | `clarify` | `{type, missing_fields, question, current_slots}` | `POST /tasks/{id}/clarify` → `Command(resume={"values": {...}})` |
-| `approval` | `approve` | `{type, request_nos, approval_ids, risk_level, violations, expires_at}` | `POST /approvals/{id}/approve\|reject` → `Command(resume={"decision": "approved", "approver_id": 1, "comment": "..."})` |
+| `approval` | `approve` | `{type, request_nos, approval_ids, risk_level, violations, expires_at}` | `POST /approvals/{id}/approve\|reject` → 决定先经领域命令落库 → `Command(resume={"approval_resume": true})`（固定唤醒信号，不含决定） |
 
 任务状态映射：clarify → `waiting_input`；approval → `waiting_approval`；其余运行中 → `running`。
 
-### 5.2 三条必须遵守的规则
-1. **`interrupt()` 之前的代码在恢复时会重跑**。因此 `approve` 节点必须是"无副作用 + 可重入"：审批单在 `request` 节点已创建，`approve` 只读+等待，恢复后才用 CAS（`status='pending'` 条件更新）写决策。
+### 5.2 四条必须遵守的规则
+1. **`interrupt()` 之前的代码在恢复时会重跑**。因此 `approve` 节点必须是"无副作用 + 可重入"：审批单在 `request` 节点已创建，`approve` 中断前只读。
 2. **未审批绝不执行**：`execute` 入口调用 `assert_executable()`，要求策略非 deny、该任务所有申请单处于 `approved`、需要审批时审批单全部 `approved`；否则 finalize(failed, `APPROVAL_REQUIRED` / `REQUEST_NOT_APPROVED`) 并写审计。
 3. **恢复后再校验策略**：`execute` 前重跑 `policy_engine.evaluate()`，若从 approved 变为 deny（例如期间配额被占满），中止执行。
+4. **审批决定只能由领域命令写入，队列只负责唤醒**：唯一的人类审批写入口是 `workflow_service.record_approval_decision`（授权、自审批限制、pending/过期校验、整单迁移、审计都在同一事务内完成）；`approve` 节点恢复后只调用 `get_task_approval_resolution` 读取数据库中的权威结果，不再写审批单。Celery / BackgroundTasks / `scripts/expire_approvals.py --resume` 只投递 `{"approval_resume": true}`；旧格式 `{"decision": "...", "approver_id": ...}` 一律拒绝（`RESUME_DECISION_NOT_ACCEPTED`），不保留兼容旁路。
 
 ### 5.3 超时
 阶段六由 `scripts/expire_approvals.py --resume` 触发（阶段七改由 Celery beat 每 5 分钟执行）：
 1. 查 `approvals where status='pending' and expires_at < now()`；
 2. 置 `status='expired'`、对应 `op_requests.status='expired'`；
 3. 写 `audit_logs(action='approval.expired')`；
-4. 以 `{"decision": "timeout", "approver_id": 0}` 恢复工作流，任务收尾为 failed(`APPROVAL_TIMEOUT`)。
-恢复时若 `approvals.status` 已非 pending，`decide_task` 以 DB 状态为准（目标状态一致则跳过，冲突则报错）。超时后可重新发起需求，旧申请单不再复用。
+4. 发送 `{"approval_resume": true}` 唤醒工作流，任务读取数据库中已落库的 `expired` 审批结果后收尾为 failed(`APPROVAL_TIMEOUT`)。
+
+超时是**唯一**不经过人工命令的状态迁移路径（`expire_approvals`，系统身份写审计）；恢复时审批人一律取自数据库，系统超时为 `NULL`，不伪造用户 ID。超时后可重新发起需求，旧申请单不再复用。
 
 ## 6. 幂等与防重复执行
 
@@ -258,7 +260,8 @@ def run_workflow(self, task_id: str, resume_value: dict | None = None) -> dict:
 - worker 配置 `--pool=solo`（Windows 无 fork）、`worker_prefetch_multiplier=1`、`task_acks_late=true`；重复投递由 `tasks.status` 状态机 + `executions.idempotency_key` + MCP 幂等键拦住，**不会产生重复副作用**。
 - `interrupt` 不是异常，图正常返回，`result["__interrupt__"]` 存在时 `apply_graph_result` 把任务置 `waiting_input`/`waiting_approval`。
 - 触发点收口在 `app/services/task_dispatch.py`：`TASK_TRIGGER=inline` 走 `BackgroundTasks`（测试/单机），`=celery` 走 `run_workflow.delay`；broker 不可用时返回 503 `BROKER_UNAVAILABLE`，不会静默丢任务。
-- beat 每 `APPROVAL_SCAN_SECONDS`（默认 300s）执行 `app.worker.tasks.expire_approvals`：置 expired → 写审计 → 投递 `run_workflow(task_id, {"decision": "timeout"})`。
+- beat 每 `APPROVAL_SCAN_SECONDS`（默认 300s）执行 `app.worker.tasks.expire_approvals`：置 expired → 写审计 → 投递 `run_workflow(task_id, {"approval_resume": true})`（只唤醒，不携带决定）。
+- 失效投递（任务已终态、不是对应等待状态、信号格式非法、审批未落库/不一致、任务被其他执行者锁定）只记录结构化告警并正常确认消息，任务保持 `waiting_*`，不会被打成 `failed`；其余异常仍走 `mark_task_failed`。
 - Redis 的三个真实职责：`idem:client_request:*`（提交幂等快路径，DB 唯一约束兜底）、`lock:task:*`（任务级互斥，Redis 故障时降级放行）、`cache:project|members:*`（只读缓存，seed/reset 时失效）。
 
 ## 9. LLM 抽象与可测性

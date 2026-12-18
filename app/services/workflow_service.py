@@ -4,9 +4,12 @@
 
 1. `evaluate_task`：从工具上下文与数据库补齐证据，调用纯函数策略引擎；
 2. `create_requests`：幂等创建 `op_requests` 与 `approvals`（恢复工作流不会重复建单）；
-3. `decide_task`：审批决策的状态机迁移（CAS），重复处理显式冲突；
-4. `claim_step` / `finish_step`：`executions` 幂等台账，事务级咨询锁串行化同键调用；
-5. `expire_approvals`：审批超时（阶段六由脚本触发，阶段七交给 Celery beat）。
+3. `record_approval_decision`：人类审批的**唯一写入口**，授权校验与整单迁移都在一个
+   事务里完成；worker/Celery/图恢复值都不能创建或改变审批决定；
+4. `resolve_task_approvals` / `get_task_approval_resolution`：从数据库推导任务的权威
+   审批结果，供恢复前校验与 `approve` 节点只读消费（审批状态不一致时 fail-closed）；
+5. `claim_step` / `finish_step`：`executions` 幂等台账，事务级咨询锁串行化同键调用；
+6. `expire_approvals`：系统超时的唯一迁移路径（阶段六由脚本触发，阶段七交给 Celery beat）。
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core import clock
-from app.core.errors import ConflictError, NotFoundError
+from app.core.errors import ConflictError, ForbiddenError, NotFoundError
 from app.core.ids import payload_hash
 from app.db.models.audit import AuditLog
 from app.db.models.enums import (
@@ -36,6 +39,7 @@ from app.db.models.enums import (
     UserRole,
 )
 from app.db.models.projects import Project
+from app.db.models.users import User
 from app.db.models.workflow import Approval, Execution, OpRequest
 from app.db.repositories.projects import MemberRepository, ProjectRepository
 from app.db.repositories.workflow import (
@@ -44,6 +48,7 @@ from app.db.repositories.workflow import (
     OpRequestRepository,
     mark_request_status,
 )
+from app.mcp.server.guard import ROLE_RANK
 from app.schemas.request_payload import validate_payload
 from app.services.policy_engine import Evidence, ProjectFacts, evaluate
 
@@ -59,7 +64,24 @@ DECISION_TO_REQUEST: dict[str, RequestStatus] = {
     "rejected": RequestStatus.REJECTED,
     "timeout": RequestStatus.EXPIRED,
 }
+# 人类审批只能写入这两个终态；timeout 只能由 `expire_approvals` 产生
+HUMAN_APPROVAL_DECISIONS: frozenset[str] = frozenset({"approved", "rejected"})
+# 审批终态 -> 恢复消息里使用的决定（与 DECISION_TO_APPROVAL 互为逆映射）
+APPROVAL_STATUS_TO_DECISION: dict[ApprovalStatus, str] = {
+    ApprovalStatus.APPROVED: "approved",
+    ApprovalStatus.REJECTED: "rejected",
+    ApprovalStatus.EXPIRED: "timeout",
+}
 RISK_OWNER_ONLY = 3
+
+
+class ApprovalResolutionUnavailable(RuntimeError):
+    """审批恢复无法继续：决定未落库、数据不一致或恢复值非法（调用方应安全跳过）。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(message)
 
 
 class ExecutionBlocked(RuntimeError):
@@ -355,79 +377,137 @@ async def create_requests(
 # ------------------------------ 审批 ------------------------------
 
 
-async def decide_task(
+async def record_approval_decision(
     session: AsyncSession,
     *,
-    task_id: uuid.UUID,
+    approval_id: int,
+    approver_id: int,
     decision: str,
-    approver_id: int | None,
     comment: str,
     now: datetime,
-    expected_approval_id: int | None = None,
 ) -> dict[str, Any]:
-    """把一次审批决策落到该任务的全部审批单上（整单审批，同进同退）。
+    """人类审批的唯一写入口：授权校验与整单迁移在同一个事务里完成。
 
-    重复处理返回 409（`expected_approval_id` 指定的审批单已不是 pending）。
+    调用方（HTTP 接口、脚本、运维工具）只提供"谁、对哪张单、做了什么决定"，
+    是否允许审批由这里判定，不能依赖上层先做过检查：
+
+    1. 按 id 顺序锁住该任务全部审批单（整单审批，与超时扫描的锁顺序一致）；
+    2. 校验目标审批存在、关联申请与任务一致、同任务申请属于同一项目；
+    3. 校验审批人存在且启用、是项目成员、满足该任务最高 `required_role`；
+    4. `approved` 禁止申请人审批自己的申请（`rejected` 语义保持不变）；
+    5. 审批单必须仍是 pending 且未过期，重复处理返回 `APPROVAL_ALREADY_DECIDED`；
+    6. 同事务迁移全部审批单与申请单，并为每张审批单写一条审计。
     """
-    if decision not in DECISION_TO_APPROVAL:
+    if decision not in HUMAN_APPROVAL_DECISIONS:
         raise ConflictError(f"非法审批决策：{decision}", code="INVALID_APPROVAL_DECISION")
 
-    target_status = DECISION_TO_APPROVAL[decision]
-    # 整单审批：先按 id 顺序锁住全部审批单，再读取状态，避免并发决策互相覆盖
-    approvals = list(
-        await ApprovalRepository(session).list_by_task(task_id, for_update=True)
-    )
-    if not approvals:
-        raise NotFoundError(f"任务 {task_id} 没有待审批记录")
+    repository = ApprovalRepository(session)
+    target = await repository.get(approval_id)
+    if target is None:
+        raise NotFoundError(f"审批单 {approval_id} 不存在")
 
-    if expected_approval_id is not None:
-        expected = next((item for item in approvals if item.id == expected_approval_id), None)
-        if expected is None:
-            raise NotFoundError(f"审批单 {expected_approval_id} 不存在")
-        if expected.status != ApprovalStatus.PENDING:
-            raise ConflictError(
-                f"审批单 {expected_approval_id} 当前状态为 {expected.status.value}，不能重复处理",
-                code="APPROVAL_ALREADY_DECIDED",
-                details={"approval_id": expected.id, "status": expected.status.value},
-            )
+    # 整单审批：先按 id 顺序锁住该任务的全部审批单，避免并发决策互相覆盖
+    approvals = list(await repository.list_by_task(target.task_id, for_update=True))
+    target = next((item for item in approvals if item.id == approval_id), None)
+    if target is None:
+        raise NotFoundError(f"审批单 {approval_id} 不存在")
 
-    if decision != "timeout":
-        # 拿到锁后复核有效期，避免"先读到未过期、再加锁时已过期"仍被通过
-        expired = next(
-            (
-                item
-                for item in approvals
-                if ApprovalStatus(item.status) == ApprovalStatus.PENDING
-                and item.expires_at < now
-            ),
-            None,
+    requests = {
+        item.id: item
+        for item in await OpRequestRepository(session).list_by_task(target.task_id)
+    }
+    target_request = requests.get(target.request_id)
+    if target_request is None:
+        raise NotFoundError(f"审批单 {approval_id} 关联的申请单不存在")
+    if any(item.task_id != target.task_id for item in requests.values()):
+        raise ConflictError(
+            f"任务 {target.task_id} 的申请单与审批单归属不一致",
+            code="APPROVAL_STATE_CONFLICT",
+            details={"task_id": str(target.task_id)},
         )
-        if expired is not None:
+    project_ids = {item.project_id for item in requests.values()}
+    if len(project_ids) != 1:
+        raise ConflictError(
+            f"任务 {target.task_id} 的申请单跨项目，拒绝审批",
+            code="APPROVAL_STATE_CONFLICT",
+            details={"project_ids": sorted(project_ids)},
+        )
+    project_id = target_request.project_id
+
+    approver = await session.get(User, approver_id)
+    if approver is None or not approver.is_active:
+        raise ForbiddenError(
+            f"审批人 {approver_id} 不存在或已停用",
+            code="APPROVER_NOT_ALLOWED",
+            details={"reason": "approver_missing" if approver is None else "approver_inactive"},
+        )
+
+    required = max(approvals, key=lambda item: ROLE_RANK[UserRole(item.required_role)])
+    required_role = UserRole(required.required_role)
+    approver_role = await MemberRepository(session).role_of(project_id, approver_id)
+    if approver_role is None or ROLE_RANK[approver_role] < ROLE_RANK[required_role]:
+        raise ForbiddenError(
+            f"需要 {required_role.value} 及以上角色才能审批该申请",
+            code="APPROVER_NOT_ALLOWED",
+            details={
+                "required_role": required_role.value,
+                "approver_role": approver_role.value if approver_role is not None else None,
+            },
+        )
+
+    if decision == "approved" and any(
+        item.applicant_id == approver_id for item in requests.values()
+    ):
+        raise ForbiddenError("审批人不得审批自己的申请", code="SELF_APPROVAL_FORBIDDEN")
+
+    current = ApprovalStatus(target.status)
+    if current != ApprovalStatus.PENDING:
+        raise ConflictError(
+            f"审批单 {approval_id} 当前状态为 {current.value}，不能重复处理",
+            code="APPROVAL_ALREADY_DECIDED",
+            details={"approval_id": approval_id, "status": current.value},
+        )
+
+    # 拿到锁后复核有效期，避免"先读到未过期、再加锁时已过期"仍被通过
+    pending = [item for item in approvals if ApprovalStatus(item.status) == ApprovalStatus.PENDING]
+    expired = next((item for item in pending if item.expires_at < now), None)
+    if expired is not None:
+        raise ConflictError(
+            f"审批单 {expired.id} 已于 {expired.expires_at.isoformat()} 过期",
+            code="APPROVAL_EXPIRED",
+            details={"approval_id": expired.id},
+        )
+
+    # 审批单仍 pending 而申请单已离开待审批态，只可能是数据不一致：拒绝继续，不擅自修正
+    drifted = [
+        item.request_no
+        for item in requests.values()
+        if RequestStatus(item.status) != RequestStatus.PENDING_APPROVAL
+    ]
+    if drifted:
+        raise ConflictError(
+            f"申请单 {', '.join(drifted)} 不在待审批状态，审批状态不一致",
+            code="APPROVAL_STATE_CONFLICT",
+            details={"request_nos": drifted},
+        )
+
+    target_status = DECISION_TO_APPROVAL[decision]
+    for item in approvals:
+        # 整单审批：只要有一张已是终态就无法再统一写入，直接冲突
+        status = ApprovalStatus(item.status)
+        if status != ApprovalStatus.PENDING:
             raise ConflictError(
-                f"审批单 {expired.id} 已于 {expired.expires_at.isoformat()} 过期",
-                code="APPROVAL_EXPIRED",
-                details={"approval_id": expired.id},
+                f"审批单 {item.id} 状态为 {status.value}，与本次决策 {decision} 冲突",
+                code="APPROVAL_STATE_CONFLICT",
+                details={"approval_id": item.id, "status": status.value},
             )
-
-    changed = 0
-    for approval in approvals:
-        current = ApprovalStatus(approval.status)
-        if current != ApprovalStatus.PENDING:
-            if current != target_status:
-                raise ConflictError(
-                    f"审批单 {approval.id} 状态为 {current.value}，与本次决策 {decision} 冲突",
-                    code="APPROVAL_STATE_CONFLICT",
-                    details={"approval_id": approval.id, "status": current.value},
-                )
-            continue
-        approval.status = target_status
-        approval.decided_at = now
-        approval.approver_id = None if decision == "timeout" else approver_id
+        item.status = target_status
+        item.decided_at = now
+        item.approver_id = approver_id
         if comment:
-            approval.comment = comment
-        changed += 1
+            item.comment = comment
 
-    request_ids = [item.request_id for item in approvals]
+    request_ids = sorted(requests)
     # 只允许从"待审批"迁移，防止迟到决策覆盖已执行完成的申请单
     await mark_request_status(
         session,
@@ -436,26 +516,86 @@ async def decide_task(
         now=now,
         expected=(RequestStatus.PENDING_APPROVAL,),
     )
-    for approval in approvals:
+    for item in approvals:
         session.add(
             AuditLog(
-                actor_type=ActorType.SYSTEM if decision == "timeout" else ActorType.USER,
-                actor_id=None if decision == "timeout" else approver_id,
+                actor_type=ActorType.USER,
+                actor_id=approver_id,
                 action=f"approval.{decision}",
                 target_type="approval",
-                target_id=str(approval.id),
-                task_id=task_id,
-                request_id=approval.request_id,
+                target_id=str(item.id),
+                task_id=target.task_id,
+                request_id=item.request_id,
                 detail={"comment": comment, "decision": decision},
             )
         )
     await session.flush()
     return {
+        "task_id": target.task_id,
         "decision": decision,
+        "approver_id": approver_id,
+        "comment": comment,
+        "decided_at": now,
         "approval_ids": [item.id for item in approvals],
         "request_ids": request_ids,
-        "changed": changed,
+        "changed": len(approvals),
     }
+
+
+def resolve_approval_rows(
+    approvals: Sequence[Approval],
+) -> tuple[dict[str, Any] | None, str]:
+    """从审批单集合推导唯一权威结果，返回 (结果, 原因码)。
+
+    结果只来自数据库：`approver_id`/`comment`/`decided_at` 不取自任何消息；
+    pending 与终态混合、或不同终态混合一律视为数据不一致（fail-closed）。
+    """
+    if not approvals:
+        return None, "APPROVALS_MISSING"
+    statuses = {ApprovalStatus(item.status) for item in approvals}
+    if ApprovalStatus.PENDING in statuses:
+        return None, "APPROVAL_PENDING"
+    if len(statuses) != 1:
+        return None, "APPROVAL_INCONSISTENT"
+    status = next(iter(statuses))
+    decision = APPROVAL_STATUS_TO_DECISION.get(status)
+    if decision is None:
+        return None, "APPROVAL_INCONSISTENT"
+
+    decided = [item for item in approvals if item.decided_at is not None]
+    latest = max(decided, key=lambda item: (item.decided_at, item.id)) if decided else None
+    approver_id = latest.approver_id if latest is not None and decision != "timeout" else None
+    return (
+        {
+            "decision": decision,
+            "approver_id": approver_id,
+            "comment": (latest.comment or "") if latest is not None else "",
+            "decided_at": (
+                latest.decided_at.isoformat()
+                if latest is not None and latest.decided_at is not None
+                else None
+            ),
+            "approval_ids": [item.id for item in approvals],
+            "source": "database",
+        },
+        "READY",
+    )
+
+
+async def resolve_task_approvals(
+    session: AsyncSession, *, task_id: uuid.UUID
+) -> tuple[dict[str, Any] | None, str]:
+    """读取任务全部审批单并推导权威结果（只读，不加锁）。"""
+    approvals = list(await ApprovalRepository(session).list_by_task(task_id))
+    return resolve_approval_rows(approvals)
+
+
+async def get_task_approval_resolution(
+    session: AsyncSession, *, task_id: uuid.UUID
+) -> dict[str, Any] | None:
+    """任务已完整落库的审批结果；None 表示不可恢复（无审批/仍 pending/数据不一致）。"""
+    resolution, _ = await resolve_task_approvals(session, task_id=task_id)
+    return resolution
 
 
 async def expire_approvals(session: AsyncSession, *, now: datetime) -> list[dict[str, Any]]:

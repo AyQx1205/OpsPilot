@@ -12,7 +12,13 @@ from typing import Any
 
 from fastapi import BackgroundTasks
 
-from app.agent.runner import resume_with_approval, resume_with_clarification, run_task
+from app.agent.runner import (
+    APPROVAL_RESUME_SIGNAL,
+    SkippableDelivery,
+    resume_with_approval,
+    resume_with_clarification,
+    run_task,
+)
 from app.core import clock
 from app.core.compat import run_with_compatible_loop
 from app.core.config import Settings, TaskTrigger
@@ -34,6 +40,14 @@ TERMINAL_STATUSES: tuple[TaskStatus, ...] = (
 def _is_task_locked(exc: BaseException) -> bool:
     """锁冲突代表"有执行者正在跑"，不能据此把任务判为终态。"""
     return isinstance(exc, ConflictError) and exc.code == "TASK_LOCKED"
+
+
+def _log_skipped(kind: str, task_id: str, code: str) -> None:
+    """失效/重复/迟到投递：结构化告警后确认消息，不改变任何业务状态。"""
+    logger.warning(
+        f"dispatch.{kind}_skipped",
+        extra={"event": "task", "task_id": task_id, "error_code": code},
+    )
 
 
 async def mark_task_failed(
@@ -73,6 +87,9 @@ async def mark_task_failed(
 async def run_inline(task_id: str, settings: Settings) -> None:
     try:
         await run_with_compatible_loop(lambda: run_task(task_id, settings=settings))
+    except SkippableDelivery as exc:
+        _log_skipped("run", task_id, exc.code)
+        return
     except Exception as exc:
         if _is_task_locked(exc):
             logger.warning(
@@ -83,15 +100,14 @@ async def run_inline(task_id: str, settings: Settings) -> None:
         await mark_task_failed(settings, task_id, "WORKFLOW_ERROR", "工作流执行异常")
 
 
-async def resume_inline(
-    task_id: str, decision: str, approver_id: int, comment: str, settings: Settings
-) -> None:
+async def resume_inline(task_id: str, settings: Settings) -> None:
     try:
         await run_with_compatible_loop(
-            lambda: resume_with_approval(
-                task_id, decision, approver_id=approver_id, comment=comment, settings=settings
-            )
+            lambda: resume_with_approval(task_id, settings=settings)
         )
+    except SkippableDelivery as exc:
+        _log_skipped("resume", task_id, exc.code)
+        return
     except Exception as exc:
         if _is_task_locked(exc):
             logger.warning(
@@ -109,6 +125,9 @@ async def clarify_inline(
         await run_with_compatible_loop(
             lambda: resume_with_clarification(task_id, dict(values), settings=settings)
         )
+    except SkippableDelivery as exc:
+        _log_skipped("clarify", task_id, exc.code)
+        return
     except Exception as exc:
         if _is_task_locked(exc):
             logger.warning(
@@ -144,22 +163,16 @@ def enqueue_run(task_id: str, settings: Settings, background: BackgroundTasks) -
 
 def enqueue_resume(
     task_id: str,
-    decision: str,
-    approver_id: int,
-    comment: str,
     settings: Settings,
     background: BackgroundTasks,
 ) -> str:
+    """只投递"审批决定已落库，请恢复"的固定信号：队列不能授予审批权限。"""
     if settings.task_trigger is TaskTrigger.CELERY:
         from app.worker.tasks import run_workflow
 
-        _enqueue(
-            run_workflow,
-            task_id,
-            {"decision": decision, "approver_id": approver_id, "comment": comment},
-        )
+        _enqueue(run_workflow, task_id, dict(APPROVAL_RESUME_SIGNAL))
         return TaskTrigger.CELERY.value
-    background.add_task(resume_inline, task_id, decision, approver_id, comment, settings)
+    background.add_task(resume_inline, task_id, settings)
     return TaskTrigger.INLINE.value
 
 

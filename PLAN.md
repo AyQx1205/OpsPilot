@@ -940,3 +940,46 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 5. 读 `docs/security-boundary.md`：确认开发态/生产前置要求边界。
 6. 复跑：`pytest -q tests/integration/test_permission_idempotency.py test_migration_business_unique.py test_compose_env.py`。
 
+## 19. OPS-001 审批恢复以数据库持久化为唯一事实来源（2026-12-18）
+
+### 19.1 问题
+
+审批 API 先把决定写入数据库，再把 `{decision, approver_id, comment}` 投递到队列；worker 原样信任消息，`approve` 节点恢复后又调用 `decide_task()` 写一次数据库。结果是：**能向队列投递消息的一方可以为 pending 审批伪造获批**，并把审批人写成任意用户（包括申请人自己），随后真实执行写工具。
+
+### 19.2 设计结论
+
+1. **人类审批只有一个写入口**：`workflow_service.record_approval_decision`。它在一个事务内完成：整单加锁（按 id 顺序）→ 目标审批/申请/任务一致性校验 → 审批人存在且启用 → 项目成员且满足该任务最高 `required_role` → `approved` 禁止自审批 → 必须 pending 且未过期 → 迁移全部审批单与申请单 → 每张审批单一条审计。旧 `decide_task()` 已删除，正常代码中不存在绕过该命令的批准/拒绝入口。
+2. **系统超时保持独立路径**：`expire_approvals()`（脚本 / Celery beat）是唯一的自动迁移入口，审批人写 `NULL`，不伪造用户 ID。
+3. **队列只唤醒**：`enqueue_resume` / Celery / BackgroundTasks / `scripts/expire_approvals.py --resume` 只投递 `{"approval_resume": true}`。旧格式（含 `decision/approver_id/comment/decided_at`）一律拒绝（`RESUME_DECISION_NOT_ACCEPTED`），不保留兼容旁路；新信号夹带决定字段同样拒绝（`RESUME_SIGNAL_INVALID`）。
+4. **恢复前读数据库**：`resolve_task_approvals()` 从任务全部审批单推导唯一结果——无审批/仍 pending/混合状态一律不可恢复（`APPROVAL_NOT_RESOLVED`，fail-closed）；`approver_id/comment/decided_at` 全部取自数据库。worker 在校验任务状态与 pending 类型之后、交给 LangGraph 之前做这一步；`approve` 节点恢复后只读该结果，不再写任何审批。
+5. **失效投递不破坏等待中的任务**：`runner.SkippableDelivery` 标记有限几类可忽略异常（`TASK_NOT_FOUND` / `TASK_ALREADY_STARTED` / `TASK_NOT_RESUMABLE` / `RESUME_SIGNAL_INVALID` / `RESUME_DECISION_NOT_ACCEPTED` / `APPROVAL_NOT_RESOLVED`，锁冲突同样按跳过处理）。`run_inline` / `resume_inline` / `clarify_inline` 与 Celery `run_workflow` 一致：结构化告警 + 正常确认，返回 `skipped` summary；任务、pending、审批、申请均不变。其余异常仍 `mark_task_failed` + ERROR 事件。
+
+### 19.3 修改文件
+
+| 类型 | 文件 |
+|---|---|
+| 修改 | `app/services/workflow_service.py`、`app/agent/runner.py`、`app/agent/nodes/decision.py`、`app/services/task_dispatch.py`、`app/worker/tasks.py`、`app/api/v1/approvals.py`、`scripts/expire_approvals.py` |
+| 新增 | `tests/integration/test_approval_resume_security.py`（14 项安全回归） |
+| 修改（测试） | `tests/integration/test_graph_approval.py`、`test_graph_checkpointer.py`、`test_audit_trail.py`、`test_workflow_concurrency.py`、`test_state_guard.py`、`test_task_failure.py`、`test_redis_celery.py`、`tests/unit/test_task_dispatch.py` |
+| 修改（文档） | `docs/workflow.md`、`docs/security-boundary.md`、`PLAN.md` |
+
+### 19.4 测试与静态检查（真实执行）
+
+| 范围 | 结果 |
+|---|---|
+| `pytest tests/unit`（排除 1 个依赖 `tmp_path` 的用例） | **163 passed，1 deselected** |
+| `pytest tests/integration`（排除两个迁移 DDL 文件） | **153 passed，11 errors**（11 项全部是沙箱 `tmp_path` 权限错误，见 19.5） |
+| 审批/恢复相关：`test_approval_api`、`test_approval_resume_security`、`test_graph_approval`、`test_graph_checkpointer`、`test_state_guard`、`test_task_failure`、`test_workflow_concurrency`、`test_audit_trail`、`test_permission_idempotency` | 全部通过（含在上一行统计中） |
+| `ruff check app tests scripts migrations` | All checks passed |
+| `mypy app` | Success（105 source files） |
+| `mypy scripts/expire_approvals.py` | Success |
+
+测试环境：临时初始化的 PostgreSQL 18 集群监听 `127.0.0.1:15432`（用户 `opspilot`，trust 认证），Redis 使用本机 `127.0.0.1:6379` 且只清理 `opspilot-test:*` 前缀；未触碰开发库与 Docker 数据卷。
+
+### 19.5 遗留问题与风险
+
+1. **两个迁移 DDL 测试未执行**：`test_data_integrity.py::test_migration_roundtrip_adds_member_index` 与 `test_migration_business_unique.py` 使用 `CREATE/DROP DATABASE`，在本沙箱的临时集群里 `DROP DATABASE` 会卡在 `ProcSignalBarrier`（最小复现：单客户端 `CREATE DATABASE` + `DROP DATABASE` 即挂起），与本次改动无关；需在 Docker 提供的 PostgreSQL 上复跑。
+2. **11 个 `tmp_path` 用例未执行**：`test_config`、`test_compose_env`、`test_rag_*` 依赖 `pytest` 的 `tmp_path`，本会话沙箱临时目录拒绝创建/枚举 `pytest-of-*`，用例在 setup 阶段报 `PermissionError`，不是断言失败。
+3. **失效投递的日志依赖监控**：伪造/重复投递现在只写 WARNING（`worker.run_skipped` / `dispatch.*_skipped`）。若无日志告警，安全事件不会主动通知。
+4. **任务 ID 非法的消息仍抛 `BadRequestError`**：worker 会尝试 `mark_task_failed`（任务不存在时为 no-op）后重新抛出；这类消息无法定位任务，未纳入 `SkippableDelivery`，避免把真正的参数错误静默吞掉。
+5. **`docs/technical-guide.md` 仍是旧恢复协议描述**：该文件不在本任务允许修改范围内，留待 Codex 决定是否同批更新。

@@ -116,14 +116,13 @@ async def test_change_and_deploy_audits_carry_task_id(database: Database) -> Non
             select(Approval).where(Approval.request_id == change_id)
         )
         assert approval is not None
-        await wf.decide_task(
+        await wf.record_approval_decision(
             session,
-            task_id=task_id,
-            decision="approved",
+            approval_id=approval.id,
             approver_id=ALICE,
+            decision="approved",
             comment="同意",
             now=clock.now(),
-            expected_approval_id=approval.id,
         )
 
     async with Caller() as caller:
