@@ -991,7 +991,7 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 1. **配置组件化与强校验**
    - `Settings` 新增 PostgreSQL/Redis 组件字段（`POSTGRES_HOST/PORT/USER/PASSWORD/DB`、`REDIS_HOST/PORT/DB/USERNAME/PASSWORD`），`DATABASE_URL` / `REDIS_URL` 仅作为兼容覆盖入口。
    - 原始密码通过 SQLAlchemy URL（PostgreSQL）/ `urllib.parse.quote`（Redis）在运行时拼装；psycopg DSN 由 `render_database_uri()` 重新 percent-encode（空格的编码、`+` 等都不会破坏 libpq URI）。
-   - 五类凭证（ADMIN、MCP_SERVICE、MCP_USER、Postgres、Redis）在 local/test/docker 全部强制强校验：至少 16 位、非历史默认值、字符分布不能过低；删除 `dev-admin-token` 测试环境自动注入、`dev-mcp-token`、`dev-mcp-user-secret`、`DEV_USER_TOKEN_SECRET`。
+   - 五类凭证（ADMIN、MCP_SERVICE、MCP_USER、Postgres、Redis）在 local/test/docker 全部强制强校验：至少 32 位、至少 8 种不同字符、不含空白/换行/控制字符、非历史默认值，并拒绝 `password12345678`、`abcdefghijklmnop`、`Admin-Token-2026!` 等常见可猜测/顺序/重复模式；删除 `dev-admin-token` 测试环境自动注入、`dev-mcp-token`、`dev-mcp-user-secret`、`DEV_USER_TOKEN_SECRET`。
    - 凭证/密钥字段使用 `SecretStr`，只在连接或身份校验边界取值；错误信息只报告变量名，不回显凭证。
 2. **Compose 与基础设施**
    - 默认 `docker-compose.yml` 不发布任何宿主机端口；新增 `docker-compose.dev.yml`，所有发布端口只绑定 `127.0.0.1`。
@@ -1033,3 +1033,26 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 3. **Etcd/TLS 仍在范围外**：Milvus profile 的 Etcd 无认证，PostgreSQL/Redis/API/MCP 未启用 TLS；未接入 KMS/Vault、自动轮换与 Docker secrets。
 4. **旧环境迁移需人工确认**：已有 `pgdata` 卷不会随 `POSTGRES_PASSWORD` 变更（需库内改密或备份后重建）；旧 `.env` 需重新生成/替换。
 5. **测试文件适配超出原清单**：因删除 `DEV_USER_TOKEN_SECRET` 与统一强校验，现有测试中的弱凭证字面量与 SecretStr 调用点被迫机械修改，未放松任何断言；需 Codex 在 Review 中确认这些适配。
+
+### 20.5 OPS-002-R1 返工记录（2026-12-18）
+
+审查反馈的修复：
+
+1. **恢复已批准的凭证强度规则**：`MIN_SECRET_LENGTH = 32`、`MIN_SECRET_UNIQUE_CHARS = 8`；新增空白/换行/控制字符拒绝、常见弱口令片段拒绝（`password12345678`、`abcdefghijklmnop`、`Admin-Token-2026!` 及大小写变体）、连续 6 位升/降序拒绝、重复片段拒绝。不强制大小写/符号组合，hex / base64 / URL-safe 随机 token 均可通过；`generate_env.py` 的 43 字符 URL-safe 输出继续通过。
+2. **新增弱值边界回归**：五类凭证分别覆盖 31/32 位、7/8 种不同字符、11 类明显弱值、空白/`\t`/`\n`/`\r`/控制字符；`.env` 生成器输出仍能通过 `Settings`；配置错误文本、`repr`/`str` 均不回显密钥。
+3. **修复 Milvus/MinIO profile**：Milvus 增加 `MINIO_ACCESS_KEY_ID` / `MINIO_SECRET_ACCESS_KEY`，与 MinIO 的 `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` 同源；MinIO 启动脚本在开始服务前校验非空、≥32 位、无空白、无常见弱模式；新增静态契约测试验证两边取值一致，并保留“默认不发布 Milvus/MinIO 端口、dev overlay 仅绑定 `127.0.0.1`”的断言。
+4. **新增真实 Redis 特殊字符认证测试**：用隔离 ACL 用户验证含 `@ : / ? # % + =` 的密码可正常连接/读写、错误密码失败、Celery broker/backend 使用同一编码 URL；测试结束删除自己创建的 ACL 用户与键。
+5. **修正迁移文档**：README 改为“备份原 `.env` → 生成到新路径 → 人工迁移非秘密配置 → 核对后替换”，补充 `pgdata` 改密、Redis AOF 改密影响，以及 `POSTGRES_PORT`/`REDIS_PORT` 同时服务本地原生连接与 dev overlay、Compose 内部固定 `5432`/`6379` 的说明。
+
+返工测试结果（真实执行）：
+
+| 命令/范围 | 结果 |
+|---|---|
+| `pytest tests/unit -q` | **380 passed** |
+| `pytest tests/integration -q`（排除两个迁移 DDL 文件） | **181 passed** |
+| `pytest tests/integration/test_infrastructure_auth.py -q` | **9 passed**（新增特殊字符 Redis 认证） |
+| `pytest tests/integration/test_compose_env.py -q` | **10 passed**（新增 MinIO→Milvus 一致性） |
+| `ruff check app tests scripts migrations` | All checks passed |
+| `mypy app scripts/generate_env.py` | Success（106 source files） |
+
+返工未执行项：仍不启动任何 Compose profile 容器（Docker 引擎不可用，且未获授权）；Milvus/MinIO 的运行时启动与凭证校验仅做静态渲染验证；两个迁移 DDL 测试仍受 `DROP DATABASE` 卡 `ProcSignalBarrier` 的环境限制。

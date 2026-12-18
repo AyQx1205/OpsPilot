@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import uuid
 from typing import Any
+from urllib.parse import quote
 
 import asyncpg
 import psycopg
@@ -35,9 +36,11 @@ from app.worker.celery_app import build_celery_app
 
 pytestmark = pytest.mark.integration
 
-WRONG_REDIS_PASSWORD = "Wrong-Redis-Password-2026"
-WRONG_POSTGRES_PASSWORD = "Wrong-Postgres-Password-2026"
-SPECIAL_PASSWORD = "P@ss:w/rd?%#&+= 2026"
+WRONG_REDIS_PASSWORD = "Mv7Kq2Xz9Rp4Lc8Nb3Wt6Hs1Jd5Gf0Ya"
+WRONG_POSTGRES_PASSWORD = "Qz4Vm8Kp2Xr7Nc3Wb9Lt5Hs1Jd6Gf0Ya"
+# 覆盖 @ : / ? # % + = 等 URI 保留字符；不含空白（空白已被强校验拒绝）
+SPECIAL_PASSWORD = "P9@ss:w/rd?%#&+=Xk4Vm2Zq7Nb5Hj1Lc8"
+SPECIAL_REDIS_PASSWORD = "Rk8@Vm3:/Xq?7#Zp%2+Nc6=Bt1Hs9Jd4Lf0Wy"
 
 
 def clone_settings(base: Settings, **overrides: Any) -> Settings:
@@ -105,6 +108,75 @@ async def test_redis_rejects_wrong_password(settings: Settings) -> None:
             await client.ping()
     finally:
         await client.close()
+
+
+async def test_redis_special_character_password_authenticates(
+    settings: Settings,
+) -> None:
+    """真实 Redis 上验证含 @ : / ? # % + = 的密码：连接、读写、错误密码与 Celery URL。"""
+    username = f"opspilot-special-{uuid.uuid4().hex[:8]}"
+    admin = redis.Redis.from_url(settings.redis_connection_url, decode_responses=True)
+    created = False
+    try:
+        try:
+            admin.execute_command(
+                "ACL",
+                "SETUSER",
+                username,
+                "on",
+                f">{SPECIAL_REDIS_PASSWORD}",
+                "~*",
+                "&*",
+                "+@all",
+            )
+            created = True
+        except redis.exceptions.ResponseError as exc:
+            pytest.skip(f"当前 Redis 账号不能创建隔离 ACL 用户：{type(exc).__name__}")
+
+        special = clone_settings(
+            settings,
+            redis_username=username,
+            redis_password=SPECIAL_REDIS_PASSWORD,
+        )
+        url = special.redis_connection_url
+        assert quote(SPECIAL_REDIS_PASSWORD, safe="") in url
+        assert SPECIAL_REDIS_PASSWORD not in url
+
+        client = RedisClient(special)
+        cache_key = client.key("infra-special", uuid.uuid4().hex)
+        try:
+            assert await client.ping() is True
+            await client.set_json(cache_key, {"ok": True}, ttl_seconds=30)
+            assert await client.get_json(cache_key) == {"ok": True}
+            assert await client.delete(cache_key) == 1
+        finally:
+            await client.delete_prefix(client.key("infra-special:"))
+            await client.close()
+
+        wrong_client = RedisClient(
+            clone_settings(
+                settings,
+                redis_username=username,
+                redis_password=WRONG_REDIS_PASSWORD,
+            )
+        )
+        try:
+            with pytest.raises(redis.exceptions.AuthenticationError):
+                await wrong_client.ping()
+        finally:
+            await wrong_client.close()
+
+        # Celery broker/backend 必须使用同一个编码后的认证 URL
+        app = build_celery_app(special)
+        try:
+            assert app.conf.broker_url == url
+            assert app.conf.result_backend == url
+        finally:
+            app.close()
+    finally:
+        if created:
+            admin.execute_command("ACL", "DELUSER", username)
+        admin.close()
 
 
 # ------------------------------ Celery ------------------------------

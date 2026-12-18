@@ -27,21 +27,21 @@ from app.core.errors import ForbiddenError, UnauthorizedError
 from app.core.security import ensure_admin_token, parse_principal
 
 STRONG_APP_CREDENTIALS: dict[str, Any] = {
-    "admin_token": "Admin-Token-Strong-Value-2026",
-    "mcp_service_token": "MCP-Service-Token-Strong-2026",
-    "mcp_user_token_secret": "MCP-User-Token-Secret-Strong-2026",
+    "admin_token": "Zq7Rm2Xv9Kp4Lw8Nc3Vb6Ht1Js5Gd0Fy",
+    "mcp_service_token": "Xr4Km8Qp2Zv7Nc3Wb9Lt5Hs1Jd6Gf0Ya",
+    "mcp_user_token_secret": "Wm6Qz2Vr9Kp4Xc8Nb3Lt7Hs1Jd5Gf0Ya",
 }
 
 STRONG_COMPONENTS: dict[str, Any] = {
     "postgres_host": "127.0.0.1",
     "postgres_port": 5432,
     "postgres_user": "opspilot",
-    "postgres_password": "Postgres-Password-Strong-2026",
+    "postgres_password": "Kx8Qm3Vz7Rp2Lc6Nb9Wt4Hs1Jd5Gf0Ya",
     "postgres_db": "opspilot",
     "redis_host": "127.0.0.1",
     "redis_port": 6379,
     "redis_db": 0,
-    "redis_password": "Redis-Password-Strong-2026",
+    "redis_password": "Vq3Zp8Km2Xr7Nc4Wb9Lt1Hs5Jd6Gf0Ya",
 }
 
 # (环境变量名, Settings 字段名)，用于五类凭证的缺失/弱值矩阵
@@ -57,14 +57,23 @@ WEAK_VALUES: tuple[str, ...] = (
     "",
     "   ",
     "short",
+    "password12345678",
+    "abcdefghijklmnop",
+    "Admin-Token-2026!",
+    "Admin-Token-2026!Admin-Token-2026!",
     "dev-admin-token",
     "dev-mcp-token",
     "dev-mcp-user-secret",
+    "DEV-ADMIN-TOKEN",
+    "Dev-Mcp-User-Secret",
     "opspilot",
     "minioadmin",
     "password",
+    "Secret-Password-2026-Secret-Password-2026",
     "1234567890123456",
     "aaaaaaaaaaaaaaaa",
+    "abcabcabcabcabcabcabcabcabcabcab",
+    "abcdefghijklmnopqrstuvwxyz012345",
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -167,6 +176,73 @@ def test_each_credential_rejects_weak_or_historical_values(
         build_settings(**{field_name: weak_value})
 
 
+# 32 位、32 种不同字符的随机值：用于长度边界
+BOUNDARY_32 = "Zq7Rm2Xv9Kp4Lw8Nc3Vb6Ht1Js5Gd0Fy"
+# 32 位、恰好 8 种不同字符且无连续序列/重复片段的随机值
+BOUNDARY_8_UNIQUE = "aebfcgdhbdagehcfcgfbdheahecadfbg"
+# 同上，但改成 7 种不同字符（把 h 换成 b）
+BOUNDARY_7_UNIQUE = "aebfcgdbbdagebcfcgfbdbeabecadfbg"
+
+
+@pytest.mark.parametrize(("env_name", "field_name"), CREDENTIAL_FIELDS)
+def test_length_boundary_is_32_characters(env_name: str, field_name: str) -> None:
+    """31 位随机值必须失败，32 位同类随机值必须通过。"""
+    with pytest.raises(ValidationError, match=env_name):
+        build_settings(**{field_name: BOUNDARY_32[:31]})
+
+    settings = build_settings(**{field_name: BOUNDARY_32})
+    assert getattr(settings, field_name).get_secret_value() == BOUNDARY_32
+
+
+@pytest.mark.parametrize(("env_name", "field_name"), CREDENTIAL_FIELDS)
+def test_unique_character_boundary_is_8(env_name: str, field_name: str) -> None:
+    """7 种不同字符必须失败，8 种不同字符且长度足够必须通过。"""
+    assert len(set(BOUNDARY_7_UNIQUE)) == 7
+    assert len(set(BOUNDARY_8_UNIQUE)) == 8
+
+    with pytest.raises(ValidationError, match=env_name):
+        build_settings(**{field_name: BOUNDARY_7_UNIQUE})
+
+    settings = build_settings(**{field_name: BOUNDARY_8_UNIQUE})
+    assert getattr(settings, field_name).get_secret_value() == BOUNDARY_8_UNIQUE
+
+
+OBVIOUS_WEAK_VALUES: tuple[str, ...] = (
+    "password12345678",
+    "abcdefghijklmnop",
+    "Admin-Token-2026!",
+    "Admin-Token-2026!Admin-Token-2026!",
+    "SECRET-KEY-2026!SECRET-KEY-2026!",
+    "dev-secret-2026!dev-secret-2026!",
+    "abcdefghijklmnopqrstuvwxyz012345",
+    "0123456789abcdefghijklmnopqrstuv",
+    "qwertyuiopasdfghjklzxcvbnm12345",
+    "abcdabcdabcdabcdabcdabcdabcdabcd",
+)
+
+
+@pytest.mark.parametrize(("env_name", "field_name"), CREDENTIAL_FIELDS)
+@pytest.mark.parametrize("obvious_value", OBVIOUS_WEAK_VALUES)
+def test_obvious_guessable_patterns_are_rejected(
+    env_name: str, field_name: str, obvious_value: str
+) -> None:
+    """常见弱口令、顺序序列、重复片段与 Admin/Secret/Dev 变体一律拒绝。"""
+    with pytest.raises(ValidationError, match=env_name):
+        build_settings(**{field_name: obvious_value})
+
+
+@pytest.mark.parametrize(("env_name", "field_name"), CREDENTIAL_FIELDS)
+@pytest.mark.parametrize("bad_char", [" ", "\t", "\n", "\r", "\x00", "\x1f", "\x7f"])
+def test_whitespace_and_control_characters_are_rejected(
+    env_name: str, field_name: str, bad_char: str
+) -> None:
+    """空白、换行、控制字符出现在任意位置都必须失败（长度仍满足 32 位）。"""
+    value = BOUNDARY_32[:16] + bad_char + BOUNDARY_32[16:]
+    assert len(value) == 33
+    with pytest.raises(ValidationError, match=env_name):
+        build_settings(**{field_name: value})
+
+
 def test_strong_credentials_are_accepted() -> None:
     settings = build_settings()
 
@@ -205,6 +281,15 @@ def test_validate_secret_does_not_echo_secret_value() -> None:
     assert "s3cret!" not in str(excinfo.value)
 
 
+def test_validation_error_text_reports_rule_but_not_value() -> None:
+    weak_value = "password12345678"
+    with pytest.raises(ValidationError) as excinfo:
+        build_settings(admin_token=weak_value)
+    message = str(excinfo.value)
+    assert "ADMIN_TOKEN" in message
+    assert weak_value not in message
+
+
 def test_missing_credentials_report_variable_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -235,8 +320,9 @@ def test_test_env_has_no_auto_injected_tokens() -> None:
 
 
 def test_special_character_passwords_are_percent_encoded() -> None:
-    pg_password = "P@ss:w/rd?%#&+= 2026"
-    redis_password = "R@ss:w/rd?%#&+=2026"
+    # 覆盖 @ : / ? # % + = 等会破坏 URI 的字符；不含空白（空白已被强校验拒绝）
+    pg_password = "P9@ss:w/rd?%#&+=Xk4Vm2Zq7Nb5Hj1Lc8"
+    redis_password = "Rk8@Vm3:/Xq?7#Zp%2+Nc6=Bt1Hs9Jd4Lf0Wy"
     settings = build_settings(
         postgres_password=pg_password,
         redis_password=redis_password,
@@ -244,7 +330,7 @@ def test_special_character_passwords_are_percent_encoded() -> None:
 
     pg_url = settings.sqlalchemy_database_url
     # SQLAlchemy URL 会把 @ : / ? % # & 等字符编码；原始密码不会直接出现在 URL 里
-    assert "P%40ss%3Aw%2Frd%3F%25%23%26" in pg_url
+    assert "P9%40ss%3Aw%2Frd%3F%25%23%26" in pg_url
     assert pg_password not in pg_url
     assert make_url(pg_url).password == pg_password
 
@@ -282,8 +368,8 @@ def test_secret_fields_are_masked_in_repr_and_str() -> None:
 
 
 def test_explicit_urls_are_accepted_without_component_passwords() -> None:
-    pg_password = "Explicit-Pg-Password-2026"
-    redis_password = "Explicit-Redis-Password-2026"
+    pg_password = "Kx8Qm3Vz7Rp2Lc6Nb9Wt4Hs1Jd5Gf0Ya"
+    redis_password = "Vq3Zp8Km2Xr7Nc4Wb9Lt1Hs5Jd6Gf0Ya"
     pg_url = (
         "postgresql+asyncpg://opspilot:"
         f"{quote(pg_password, safe='')}@db.internal:5433/opspilot"

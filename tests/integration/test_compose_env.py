@@ -50,8 +50,14 @@ FORBIDDEN_LITERALS: tuple[str, ...] = (
     "dev-admin-token",
     "dev-mcp-token",
     "dev-mcp-user-secret",
-    "minioadmin",
     "opspilot:opspilot",
+)
+
+# 这些弱值只能作为“拒绝规则”出现，不能作为任何默认赋值出现
+FORBIDDEN_DEFAULT_PATTERNS: tuple[str, ...] = (
+    r"MINIO_ROOT_PASSWORD[=:]\s*minioadmin",
+    r":-minioadmin",
+    r"MINIO_SECRET_ACCESS_KEY[=:]\s*minioadmin",
 )
 
 
@@ -166,6 +172,8 @@ def test_compose_and_env_example_have_no_weak_defaults() -> None:
     for name, text in compose_texts.items():
         for literal in FORBIDDEN_LITERALS:
             assert literal not in text, f"{name} 仍包含弱默认值 {literal}"
+        for pattern in FORBIDDEN_DEFAULT_PATTERNS:
+            assert not re.search(pattern, text), f"{name} 仍把 minioadmin 作为默认值"
         assert not re.search(
             r"\$\{(?:ADMIN_TOKEN|MCP_SERVICE_TOKEN|MCP_USER_TOKEN_SECRET|"
             r"POSTGRES_PASSWORD|REDIS_PASSWORD|MINIO_ROOT_PASSWORD):-[^}]+\}",
@@ -235,9 +243,59 @@ def test_minio_profile_has_no_weak_defaults_and_is_optional() -> None:
     command_text = " ".join(minio.get("command") or [])
     assert "MINIO_ROOT_USER" in command_text
     assert "MINIO_ROOT_PASSWORD" in command_text
-    assert "minioadmin" not in json.dumps(rendered)
+    # minioadmin 只作为启动脚本里的拒绝模式出现，不能成为默认值
+    assert '"MINIO_ROOT_PASSWORD": "minioadmin"' not in json.dumps(rendered)
 
     # 该服务不在默认 Compose 的 services 列表中，未启用 profile 不要求其密钥
-    assert "minioadmin" not in (PROJECT_ROOT / "docker-compose.yml").read_text(
-        encoding="utf-8"
-    )
+    compose_text = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    for pattern in FORBIDDEN_DEFAULT_PATTERNS:
+        assert not re.search(pattern, compose_text)
+
+
+def test_minio_credentials_propagate_to_milvus() -> None:
+    """MinIO 与 Milvus 必须使用同一组用户/密码变量，且值一致。"""
+    minio_user = "opspilot-minio-propagate-user"
+    minio_password = "Zx8Km3Qp7Vr2Lc6Nb9Wt4Hs1Jd5Gf0Ya"
+    env = {
+        **STRONG_ENV,
+        "MINIO_ROOT_USER": minio_user,
+        "MINIO_ROOT_PASSWORD": minio_password,
+    }
+    rendered = _rendered(env, profile="milvus")
+
+    minio_env = rendered["services"]["minio"]["environment"]
+    assert minio_env["MINIO_ROOT_USER"] == minio_user
+    assert minio_env["MINIO_ROOT_PASSWORD"] == minio_password
+
+    milvus_env = rendered["services"]["milvus"]["environment"]
+    assert milvus_env["MINIO_ACCESS_KEY_ID"] == minio_user
+    assert milvus_env["MINIO_SECRET_ACCESS_KEY"] == minio_password
+    assert milvus_env["MINIO_ACCESS_KEY_ID"] == minio_env["MINIO_ROOT_USER"]
+    assert milvus_env["MINIO_SECRET_ACCESS_KEY"] == minio_env["MINIO_ROOT_PASSWORD"]
+
+    # 默认 Compose 不发布 Milvus / MinIO 端口；dev overlay 只绑定 127.0.0.1
+    assert not rendered["services"]["milvus"].get("ports")
+    assert not rendered["services"]["minio"].get("ports")
+    dev = _rendered(env, files=("docker-compose.yml", DEV_FILE), profile="milvus")
+    assert dev["services"]["milvus"]["ports"][0]["host_ip"] == "127.0.0.1"
+    assert not dev["services"]["minio"].get("ports")
+
+
+def test_minio_startup_rejects_missing_short_and_weak_credentials() -> None:
+    """profile 启用时，MinIO 启动脚本在开始服务前校验凭证强度（静态契约）。"""
+    rendered = _rendered(profile="milvus")
+    command_text = "\n".join(rendered["services"]["minio"].get("command") or [])
+
+    # 缺省即失败
+    assert "are required for the milvus profile" in command_text
+    # 长度下限与部署文档一致（32 位）
+    assert "$${#pass}" in command_text
+    assert "-lt 32" in command_text
+    # 空白与常见弱模式检查
+    assert "[[:space:]]" in command_text
+    assert "*password*" in command_text
+    assert "*admin*" in command_text
+    # 失败发生在 exec minio 之前
+    assert command_text.index("exit 1") < command_text.index("exec minio server")
+    # 变量只从环境读取，不写死任何密码（minioadmin 仅作为拒绝模式出现）
+    assert '"MINIO_ROOT_PASSWORD": "minioadmin"' not in json.dumps(rendered)

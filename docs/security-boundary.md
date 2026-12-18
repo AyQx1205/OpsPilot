@@ -95,7 +95,7 @@ X-User-Id（开发态）
 
 | 控制 | 当前实现 | 边界/说明 |
 |---|---|---|
-| 五类凭证强校验 | `ADMIN_TOKEN`、`MCP_SERVICE_TOKEN`、`MCP_USER_TOKEN_SECRET`、`POSTGRES_PASSWORD`、`REDIS_PASSWORD` 在任何环境都强制校验：至少 16 位、非历史默认值、字符分布不能过低 | 缺失、过短或弱值导致启动失败；错误信息只报变量名，不回显值 |
+| 五类凭证强校验 | `ADMIN_TOKEN`、`MCP_SERVICE_TOKEN`、`MCP_USER_TOKEN_SECRET`、`POSTGRES_PASSWORD`、`REDIS_PASSWORD` 在任何环境都强制校验：至少 32 位、至少 8 种不同字符、非历史默认值、不含空白/换行/控制字符、不匹配常见可猜测模式 | 缺失、过短、弱值或可猜测值导致启动失败；错误信息只报变量名与规则，不回显值；不强制大小写/符号组合（hex、base64、URL-safe 均可） |
 | 无弱默认值 | 删除 `dev-admin-token` 自动注入、`dev-mcp-token`、`dev-mcp-user-secret`、`DEV_USER_TOKEN_SECRET`、Compose 中的 `opspilot` 密码与 `minioadmin` | 旧 `.env` 必须按 README 迁移；不保留兼容弱值 |
 | 凭证保护 | 凭证与 API Key 字段使用 `SecretStr`，只在建立连接/校验身份时取值 | 不进入 repr、异常消息、健康响应；`/readyz` 只返回检查项名称 |
 | 连接 URL 构造 | PostgreSQL/Redis 以 `POSTGRES_*` / `REDIS_*` 组件为主；原始密码由 SQLAlchemy URL / percent-encoding 拼装，psycopg DSN 重新编码 | 密码可含 `@ : / ? # % + 空格` 等特殊字符；显式 `DATABASE_URL`/`REDIS_URL` 仅作兼容覆盖且必须自行编码 |

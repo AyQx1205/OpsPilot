@@ -44,11 +44,12 @@ logging.raiseExceptions = False
 
 # 测试专用的强凭证（与生产默认无关）：五类凭证在测试环境同样强校验，
 # 不再有 "dev-admin-token" / "dev-mcp-*" 之类自动注入的弱令牌。
-TEST_POSTGRES_PASSWORD = os.getenv("TEST_POSTGRES_PASSWORD", "OpsPilot-Test-Postgres-Password-2026")
-TEST_REDIS_PASSWORD = os.getenv("TEST_REDIS_PASSWORD", "OpsPilot-Test-Redis-Password-2026")
-TEST_ADMIN_TOKEN = os.getenv("TEST_ADMIN_TOKEN", "OpsPilot-Test-Admin-Token-2026")
-TEST_MCP_SERVICE_TOKEN = "OpsPilot-Test-MCP-Service-Token-2026"
-TEST_MCP_USER_TOKEN_SECRET = "OpsPilot-Test-MCP-User-Token-Secret-2026"
+# 取值满足强校验基线：≥32 位、≥8 种不同字符、无空白/控制字符、无弱口令片段。
+TEST_POSTGRES_PASSWORD = os.getenv("TEST_POSTGRES_PASSWORD", "Kx8Qm3Vz7Rp2Lc6Nb9Wt4Hs1Jd5Gf0Ya")
+TEST_REDIS_PASSWORD = os.getenv("TEST_REDIS_PASSWORD", "Vq3Zp8Km2Xr7Nc4Wb9Lt1Hs5Jd6Gf0Ya")
+TEST_ADMIN_TOKEN = os.getenv("TEST_ADMIN_TOKEN", "Zq7Rm2Xv9Kp4Lw8Nc3Vb6Ht1Js5Gd0Fy")
+TEST_MCP_SERVICE_TOKEN = "Xr4Km8Qp2Zv7Nc3Wb9Lt5Hs1Jd6Gf0Ya"
+TEST_MCP_USER_TOKEN_SECRET = "Wm6Qz2Vr9Kp4Xc8Nb3Lt7Hs1Jd5Gf0Ya"
 ADMIN_TOKEN = TEST_ADMIN_TOKEN
 
 BASE_DATABASE_URL = os.getenv(

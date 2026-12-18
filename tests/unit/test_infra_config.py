@@ -43,14 +43,14 @@ def _settings(**overrides: Any) -> Settings:
         "mcp_service_token": TEST_MCP_SERVICE_TOKEN,
         "mcp_user_token_secret": TEST_MCP_USER_TOKEN_SECRET,
         "postgres_password": TEST_POSTGRES_PASSWORD,
-        "redis_password": "Redis-Password-Strong-2026",
+        "redis_password": "Vq3Zp8Km2Xr7Nc4Wb9Lt1Hs5Jd6Gf0Ya",
     }
     base.update(overrides)
     return Settings(**base)
 
 
 def test_psycopg_dsn_conversion_round_trips_special_characters() -> None:
-    password = "P@ss:w/rd?%#&+= 2026"
+    password = "P9@ss:w/rd?%#&+=Xk4Vm2Zq7Nb5Hj1Lc8"
     settings = _settings(postgres_password=password)
     dsn = psycopg_dsn(settings.sqlalchemy_database_url)
 
@@ -70,7 +70,7 @@ def test_psycopg_dsn_requires_asyncpg_sqlalchemy_url() -> None:
 
 
 def test_celery_broker_and_backend_use_authenticated_redis_url() -> None:
-    password = "R@ss:w/rd?%#&+=2026"
+    password = "Rk8@Vm3:/Xq?7#Zp%2+Nc6=Bt1Hs9Jd4Lf0Wy"
     settings = _settings(redis_password=password)
     app = build_celery_app(settings)
 
@@ -104,7 +104,7 @@ def test_generated_values_are_strong_and_unique() -> None:
         "REDIS_PASSWORD",
         "MINIO_ROOT_PASSWORD",
     ):
-        assert len(first[key]) >= 16
+        assert len(first[key]) >= 32
         assert first[key] != second[key]
     assert first["MINIO_ROOT_USER"].startswith("opspilot-minio-")
 
@@ -112,12 +112,12 @@ def test_generated_values_are_strong_and_unique() -> None:
 def test_render_env_replaces_placeholders() -> None:
     template = "# comment\nADMIN_TOKEN=\nPOSTGRES_PASSWORD=\nOTHER=keep\n"
     values = {
-        "ADMIN_TOKEN": "Admin-Generated-Strong-Value-2026",
-        "POSTGRES_PASSWORD": "Postgres-Generated-Strong-Value-2026",
+        "ADMIN_TOKEN": "Zq7Rm2Xv9Kp4Lw8Nc3Vb6Ht1Js5Gd0Fy",
+        "POSTGRES_PASSWORD": "Kx8Qm3Vz7Rp2Lc6Nb9Wt4Hs1Jd5Gf0Ya",
     }
     rendered = render_env(template, values)
-    assert "ADMIN_TOKEN=Admin-Generated-Strong-Value-2026" in rendered
-    assert "POSTGRES_PASSWORD=Postgres-Generated-Strong-Value-2026" in rendered
+    assert f"ADMIN_TOKEN={values['ADMIN_TOKEN']}" in rendered
+    assert f"POSTGRES_PASSWORD={values['POSTGRES_PASSWORD']}" in rendered
     assert "OTHER=keep" in rendered
     assert "# comment" in rendered
 
@@ -159,7 +159,7 @@ def test_generate_env_file_writes_strong_secrets_without_echo(
         "REDIS_PASSWORD",
         "MINIO_ROOT_PASSWORD",
     ):
-        assert len(secrets[key]) >= 16
+        assert len(secrets[key]) >= 32
         # 生成的密钥不得出现在 stdout/stderr（脚本只打印路径）
         assert secrets[key] not in captured.out
         assert secrets[key] not in captured.err

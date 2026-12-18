@@ -37,9 +37,13 @@ from app.mcp.auth import DEFAULT_TOKEN_TTL_SECONDS
 
 logger = logging.getLogger(__name__)
 
-# 凭证强度基线：至少 16 位、不等于历史默认值、字符分布不能过低
-MIN_SECRET_LENGTH = 16
-MIN_SECRET_UNIQUE_CHARS = 5
+# 凭证强度基线（与 README / 安全边界文档保持一致）：
+# 至少 32 位、至少 8 种不同字符、不含空白或控制字符、不等于历史默认值，
+# 也不匹配常见可猜测模式。不强制大小写/符号组合：hex、base64、URL-safe
+# 随机 token 只要满足长度与字符分布即可通过。
+MIN_SECRET_LENGTH = 32
+MIN_SECRET_UNIQUE_CHARS = 8
+# 历史默认值与常见弱口令（比较时统一转小写）
 WEAK_SECRETS: frozenset[str] = frozenset(
     {
         "dev-admin-token",
@@ -49,6 +53,9 @@ WEAK_SECRETS: frozenset[str] = frozenset(
         "minioadmin",
         "password",
         "password123",
+        "password12345678",
+        "abcdefghijklmnop",
+        "admin-token-2026!",
         "changeme",
         "change-me",
         "secret",
@@ -61,32 +68,103 @@ WEAK_SECRETS: frozenset[str] = frozenset(
 )
 WEAK_SECRET_PREFIXES: tuple[str, ...] = (
     "dev-",
+    "dev_",
     "change-me",
     "changeme",
     "example",
     "sample",
     "placeholder",
     "your-",
+    "admin-",
+    "secret-",
+    "password-",
 )
+# 出现在任意位置都视为“明显可猜测”：口令词、品牌词、占位词
+WEAK_SECRET_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "admin",
+    "secret",
+    "changeme",
+    "change-me",
+    "qwerty",
+    "asdf",
+    "letmein",
+    "welcome",
+    "example",
+    "sample",
+    "default",
+    "placeholder",
+    "opspilot",
+    "minioadmin",
+    "dev-token",
+    "test-token",
+)
+# 连续升/降序字符达到 6 个即拒绝（如 abcdef / 123456 / 654321）
+MIN_SEQUENTIAL_RUN = 6
+# 相邻重复片段达到 4 个字符且连续出现两次即拒绝（如 abcdabcd）
+MIN_REPEATED_CHUNK = 4
+
+
+def _has_whitespace_or_control(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _has_sequential_run(value: str, run: int = MIN_SEQUENTIAL_RUN) -> bool:
+    """是否存在长度为 run 的连续升序/降序字符。"""
+    if run < 2 or len(value) < run:
+        return False
+    ascending = 1
+    descending = 1
+    for previous, current in zip(value, value[1:], strict=False):
+        delta = ord(current) - ord(previous)
+        ascending = ascending + 1 if delta == 1 else 1
+        descending = descending + 1 if delta == -1 else 1
+        if max(ascending, descending) >= run:
+            return True
+    return False
+
+
+def _is_repetitive(value: str) -> bool:
+    """整串是短片段重复，或任意位置出现 4+ 字符的相邻重复片段。"""
+    length = len(value)
+    for size in range(MIN_REPEATED_CHUNK, length // 2 + 1):
+        if length % size == 0 and value == value[:size] * (length // size):
+            return True
+    for size in range(MIN_REPEATED_CHUNK, 9):
+        for index in range(0, length - 2 * size + 1):
+            if value[index : index + size] == value[index + size : index + 2 * size]:
+                return True
+    return False
 
 
 def validate_secret(name: str, value: str) -> str:
-    """强校验一条凭证；错误信息只包含变量名，绝不回显凭证原文。"""
-    if not value or not value.strip():
+    """强校验一条凭证；错误信息只包含变量名与规则，绝不回显凭证原文。"""
+    if not value:
         raise ValueError(
             f"{name} 缺失：必须设置至少 {MIN_SECRET_LENGTH} 位的随机凭证"
         )
-    if value != value.strip():
-        raise ValueError(f"{name} 不能包含首尾空白")
+    if _has_whitespace_or_control(value):
+        raise ValueError(f"{name} 不能包含空白、换行或控制字符")
     lowered = value.lower()
     if lowered in WEAK_SECRETS or lowered.startswith(WEAK_SECRET_PREFIXES):
-        raise ValueError(f"{name} 使用了已废弃的弱默认值，必须更换为随机凭证")
-    if len(value) < MIN_SECRET_LENGTH:
         raise ValueError(
-            f"{name} 强度不足：至少需要 {MIN_SECRET_LENGTH} 位随机凭证"
+            f"{name} 使用了已废弃的弱默认值或可猜测前缀，必须更换为随机凭证"
         )
-    if len(set(value)) < MIN_SECRET_UNIQUE_CHARS or lowered.isdigit():
-        raise ValueError(f"{name} 强度不足：字符分布过于简单")
+    if any(token in lowered for token in WEAK_SECRET_SUBSTRINGS):
+        raise ValueError(f"{name} 包含常见弱口令片段，必须更换为随机凭证")
+    if len(value) < MIN_SECRET_LENGTH:
+        raise ValueError(f"{name} 强度不足：至少需要 {MIN_SECRET_LENGTH} 位随机凭证")
+    if len(set(value)) < MIN_SECRET_UNIQUE_CHARS:
+        raise ValueError(
+            f"{name} 强度不足：至少需要 {MIN_SECRET_UNIQUE_CHARS} 种不同字符"
+        )
+    if lowered.isdigit():
+        raise ValueError(f"{name} 强度不足：不能是纯数字")
+    if _has_sequential_run(value):
+        raise ValueError(f"{name} 包含连续字符序列，必须更换为随机凭证")
+    if _is_repetitive(value):
+        raise ValueError(f"{name} 是重复片段构造的弱值，必须更换为随机凭证")
     return value
 
 

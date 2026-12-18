@@ -211,10 +211,29 @@ services:
       - -c
       - |
         set -eu
-        if [ -z "$${MINIO_ROOT_USER:-}" ] || [ -z "$${MINIO_ROOT_PASSWORD:-}" ]; then
+        user="$${MINIO_ROOT_USER:-}"
+        pass="$${MINIO_ROOT_PASSWORD:-}"
+        if [ -z "$$user" ] || [ -z "$$pass" ]; then
           echo "MINIO_ROOT_USER / MINIO_ROOT_PASSWORD are required for the milvus profile" >&2
           exit 1
         fi
+        case "$$user" in
+          *[[:space:]]*) echo "MINIO_ROOT_USER must not contain whitespace" >&2; exit 1 ;;
+        esac
+        if [ "$${#pass}" -lt 32 ]; then
+          echo "MINIO_ROOT_PASSWORD must be at least 32 characters" >&2
+          exit 1
+        fi
+        case "$$pass" in
+          *[[:space:]]*) echo "MINIO_ROOT_PASSWORD must not contain whitespace" >&2; exit 1 ;;
+        esac
+        lower=$$(printf '%s' "$$pass" | tr '[:upper:]' '[:lower:]')
+        case "$$lower" in
+          *password*|*passwd*|*admin*|*secret*|*minioadmin*|*changeme*|*qwerty*|*example*|*default*)
+            echo "MINIO_ROOT_PASSWORD uses a common or guessable pattern" >&2
+            exit 1
+            ;;
+        esac
         exec minio server /minio_data --console-address ":9001"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
@@ -232,6 +251,9 @@ services:
     environment:
       ETCD_ENDPOINTS: etcd:2379
       MINIO_ADDRESS: minio:9000
+      # 与 MinIO 使用完全相同的一组变量，避免两侧凭证漂移
+      MINIO_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-}
     volumes:
       - milvusdata:/var/lib/milvus
     depends_on:

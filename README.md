@@ -182,7 +182,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe scripts\generate_env.py --output .env.local
 ```
 
-`.env.example` 不包含任何可直接使用的密钥；五类凭证（`ADMIN_TOKEN`、`MCP_SERVICE_TOKEN`、`MCP_USER_TOKEN_SECRET`、`POSTGRES_PASSWORD`、`REDIS_PASSWORD`）缺失或沿用历史弱默认值都会让服务启动失败，见 [7.9 环境差异与强制校验](#79-环境差异与强制校验)。
+生成器输出 43 字符的 URL-safe 随机 token，满足“至少 32 位、至少 8 种不同字符”的基线，可直接通过启动校验。`.env.example` 不包含任何可直接使用的密钥；五类凭证（`ADMIN_TOKEN`、`MCP_SERVICE_TOKEN`、`MCP_USER_TOKEN_SECRET`、`POSTGRES_PASSWORD`、`REDIS_PASSWORD`）缺失、过短、字符分布过低或沿用历史弱默认值都会让服务启动失败，见 [7.9 环境差异与强制校验](#79-环境差异与强制校验)。
 
 > 单进程演示建议在 `.env` 中设置 `TASK_TRIGGER=inline`。`.env.example` 默认是 `celery`，此时必须同时启动 worker/beat，否则提交任务会返回 `503 BROKER_UNAVAILABLE`。
 
@@ -282,7 +282,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `ADMIN_TOKEN` | 空 | 管理接口令牌（请求头 `X-Admin-Token`）。必须为 16 位以上随机强凭证，缺失或弱值启动失败 |
+| `ADMIN_TOKEN` | 空 | 管理接口令牌（请求头 `X-Admin-Token`）。必须为至少 32 位、8 种以上不同字符的随机强凭证，缺失或弱值启动失败 |
 | `ALLOW_HEADER_AUTH` | `true` | 是否接受可信头 `X-User-Id`（开发态简化方案）。Docker 环境必须显式声明 |
 
 ### 7.4 LLM 与向量
@@ -340,7 +340,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 |---|---|---|
 | `POSTGRES_PASSWORD` | **必填（强）** | 同时用于 postgres 容器初始化、认证健康检查与应用连接；缺少时 `docker compose config` 直接失败 |
 | `REDIS_PASSWORD` | **必填（强）** | 同时用于 Redis `--requirepass`、健康检查、应用与 Celery broker/backend |
-| `POSTGRES_PORT` / `REDIS_PORT` | `15432` / `16379` | **仅 dev overlay** 的 `127.0.0.1` 端口映射 |
+| `POSTGRES_PORT` / `REDIS_PORT` | `15432` / `16379` | 本地原生应用直连端口 + dev overlay 的 `127.0.0.1` 端口映射；Compose 内部应用固定用 `5432`/`6379` |
 | `API_PORT` / `MCP_PORT` / `MILVUS_PORT` | `8000` / `8001` / `19530` | **仅 dev overlay** 的 `127.0.0.1` 端口映射 |
 | `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` | 空 | 仅 `--profile milvus` 需要；启用后容器启动会校验非空，不再有 `minioadmin` 弱默认值 |
 
@@ -354,7 +354,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | `ALLOW_HEADER_AUTH` | 默认开启 | 默认开启 | **必须显式声明** `true`/`false` |
 | 裸头身份 | 允许（开发态） | 允许（测试） | 由 `ALLOW_HEADER_AUTH` 决定 |
 
-五类凭证缺失、过短（< 16 位）、字符分布过低或命中历史默认值时，`Settings` 校验失败并只报告变量名、不回显值。`SecretStr` 字段在 repr、异常与健康响应中均被脱敏。生产部署前还应关闭 `ALLOW_HEADER_AUTH` 并接入真实鉴权（详见 [docs/security-boundary.md](docs/security-boundary.md)）。
+五类凭证缺失、过短（< 32 位）、不同字符少于 8 种、含空白/换行/控制字符，或命中历史默认值/常见可猜测模式（如 `password12345678`、`abcdefghijklmnop`、`Admin-Token-2026!` 及其变体）时，`Settings` 校验失败并只报告变量名与规则、不回显值。不强制大小写与符号组合：hex、base64、URL-safe 随机 token 均可通过。`SecretStr` 字段在 repr、异常与健康响应中均被脱敏。生产部署前还应关闭 `ALLOW_HEADER_AUTH` 并接入真实鉴权（详见 [docs/security-boundary.md](docs/security-boundary.md)）。
 
 ## 8. 使用示例
 
@@ -603,10 +603,26 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 
 **从旧环境迁移**
 
-1. **旧 `.env`**：旧示例中的 `ADMIN_TOKEN=dev-admin-token`、`MCP_SERVICE_TOKEN=dev-mcp-token`、`MCP_USER_TOKEN_SECRET=dev-mcp-user-secret`、`POSTGRES_PASSWORD=opspilot` 与不带密码的 `REDIS_URL` 都会被新的强校验拒绝。请删除 `.env` 后重新运行 `scripts/generate_env.py`（脚本拒绝覆盖已有文件），或手工把五个凭证替换为随机强值并改回组件变量。
-2. **旧的直接 URL**：如果 `.env` 里保留了 `DATABASE_URL` / `REDIS_URL`，它们会覆盖组件配置。请删除这两行、改用 `POSTGRES_*` / `REDIS_*` 组件变量；如确需保留 URL，密码必须自行 percent-encode 且通过强校验。
-3. **已有 `pgdata` 卷**：PostgreSQL 只在首次初始化空卷时读取 `POSTGRES_PASSWORD`。已有卷不会自动改密码——要么继续使用旧密码（但旧密码可能不满足强校验，需先在库内 `ALTER USER` 改成强密码），要么备份后删除卷再初始化。删除卷会清空数据，必须先确认备份。
-4. **已有 `redisdata` 卷**：Redis 现在强制 `requirepass`；旧数据仍可读取，但客户端必须使用新的 `REDIS_PASSWORD`（AOF 中不会保存密码）。如启用 ACL 用户，请保证 `REDIS_USERNAME` 与密码匹配。
+1. **先备份原 `.env`**：`Copy-Item .env .env.backup-<日期>`（或 `cp .env .env.backup-<日期>`）并确认备份可用；**不要直接删除或覆盖**用户现有的 `.env`。
+2. **生成到新路径**：`scripts/generate_env.py` 拒绝覆盖已有文件，因此先生成到临时文件：
+
+   ```powershell
+   .\.venv\Scripts\python.exe scripts\generate_env.py --output .env.new
+   ```
+
+   然后人工把原 `.env` 中的非秘密配置（`OPENAI_*`、`LANGFUSE_*`、`LLM_MODE`、`VECTOR_DB_URI`、端口等）迁移到 `.env.new`。旧示例中的 `ADMIN_TOKEN=dev-admin-token`、`MCP_SERVICE_TOKEN=dev-mcp-token`、`MCP_USER_TOKEN_SECRET=dev-mcp-user-secret`、`POSTGRES_PASSWORD=opspilot` 与不带密码的 `REDIS_URL` 都会被新的强校验拒绝，必须换成新生成的强值。
+3. **核对后替换**：确认 `.env.new` 中五类凭证齐全、非秘密配置已迁移后，再以原子方式替换，并保留备份：
+
+   ```powershell
+   Move-Item .env .env.old -Force
+   Move-Item .env.new .env
+   ```
+
+   启动失败时用 `.env.old` 回滚，逐项排查后再替换。
+4. **旧的直接 URL**：如果 `.env` 里保留了 `DATABASE_URL` / `REDIS_URL`，它们会覆盖组件配置。建议改用 `POSTGRES_*` / `REDIS_*` 组件变量；如确需保留 URL，密码必须自行 percent-encode 且通过强校验。
+5. **已有 `pgdata` 卷**：PostgreSQL 只在首次初始化空卷时读取 `POSTGRES_PASSWORD`，已有卷**不会**随 `.env` 改密。请在库内执行 `ALTER USER <user> WITH PASSWORD '<新强密码>'` 后再重启；或备份数据后删除卷重新初始化。删除卷会清空全部业务数据，必须先确认备份。
+6. **已有 `redisdata` 卷**：Redis 现在强制 `requirepass`。`redisdata` 卷中的 AOF/RDB 只保存数据，不保存密码；因此改密后旧数据仍可读，但所有客户端（应用、Celery、健康检查）必须同步使用新的 `REDIS_PASSWORD`。如使用 ACL 用户，还要保证 `REDIS_USERNAME` 与密码在 Redis 侧已创建。
+7. **端口语义**：`POSTGRES_PORT` / `REDIS_PORT` 同时用于两处——本地原生应用通过 `POSTGRES_HOST/REDIS_HOST` 直连时使用该端口；`docker-compose.dev.yml` 也用它做宿主机端口映射。Compose 内部的应用始终使用 `postgres:5432` / `redis:6379`（由主 Compose 固定），不受 `.env` 中这两个变量影响。
 
 验收与运维建议：
 
