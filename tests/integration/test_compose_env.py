@@ -31,6 +31,10 @@ DEV_FILE = "docker-compose.dev.yml"
 
 # 渲染测试使用的强凭证（不是任何默认值，只存在于测试进程）
 STRONG_ENV: dict[str, str] = {
+    "AUTH_MODE": "oidc_jwt",
+    "OIDC_ISSUER": "https://idp.example.com/",
+    "OIDC_AUDIENCE": "opspilot-api",
+    "OIDC_JWKS_URL": "https://idp.example.com/.well-known/jwks.json",
     "ADMIN_TOKEN": "Compose-Test-Admin-Token-2026",
     "MCP_SERVICE_TOKEN": "Compose-Test-Service-Token-2026",
     "MCP_USER_TOKEN_SECRET": "Compose-Test-User-Token-Secret-2026",

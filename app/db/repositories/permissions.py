@@ -17,6 +17,7 @@ class PermissionRepository(BaseRepository):
         self,
         *,
         project_id: int | None = None,
+        project_ids: Sequence[int] | None = None,
         user_id: int | None = None,
         active_only: bool = False,
         now: datetime | None = None,
@@ -26,6 +27,8 @@ class PermissionRepository(BaseRepository):
         stmt = select(Permission).order_by(Permission.id)
         if project_id is not None:
             stmt = stmt.where(Permission.project_id == project_id)
+        if project_ids is not None:
+            stmt = stmt.where(Permission.project_id.in_(list(project_ids)))
         if user_id is not None:
             stmt = stmt.where(Permission.user_id == user_id)
         if active_only:

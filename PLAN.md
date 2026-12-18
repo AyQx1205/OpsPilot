@@ -1056,3 +1056,46 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 | `mypy app scripts/generate_env.py` | Success（106 source files） |
 
 返工未执行项：仍不启动任何 Compose profile 容器（Docker 引擎不可用，且未获授权）；Milvus/MinIO 的运行时启动与凭证校验仅做静态渲染验证；两个迁移 DDL 测试仍受 `DROP DATABASE` 卡 `ProcSignalBarrier` 的环境限制。
+
+## 21. OPS-003 REST 身份认证与项目级授权加固（2026-12-18）
+
+### 21.1 实现摘要
+
+1. **认证模式彻底分离**：新增 `AUTH_MODE=oidc_jwt|dev_header`（无默认值）。`dev_header` 仅 local/test 可启用，docker 配置校验直接拒绝；`oidc_jwt` 完全忽略 `X-User-Id`，`dev_header` 完全不解析 `Authorization`，两者互不回退。管理端 `X-Admin-Token` 与两种模式无关。
+2. **OIDC JWT 资源服务器**（`app/core/oidc.py`）：PyJWT 验签；非对称算法白名单（拒绝 none/HS*）；强制 `kid`、签名、`iss`、`aud`、`exp`、`nbf`、`sub`；JWKS 缓存带 TTL、未知 kid 单次强制刷新、刷新冷却与 key rotation；只信任配置的 JWKS，忽略 token 的 `jku`/`x5u`；无效 token 401，IdP 不可用且无可用 key 503，始终不回退 Header；令牌不写日志/响应。
+3. **本地主体映射**：`users.external_subject`（可空、唯一）+ Alembic 迁移 `e3b8c1f4a2d7`（含 downgrade）；JWT `sub` 只按该列映射活跃用户，不按 username/email 回退、不自动建用户。
+4. **统一项目授权**（`app/services/authorization_service.py`）：成员关系、角色、对象归属、可见项目集合集中判定；REST 不再从 MCP guard 导入 `member_project_ids`；列表查询用 SQL `IN` 收窄；对象详情不存在与无权访问同为 404；任务及其子资源 owner-only，申请/审批 member-read；写审批仍走 OPS-001 `record_approval_decision()`。
+5. **Catalog 收敛**：项目/成员/配额/权限/部署/资源按成员项目过滤；用户列表仅本人与共享项目成员、邮箱仅本人可见；显式非成员 `project_id` 返回 403；资源无项目过滤为“成员项目 + 未分配公共池”；项目/成员缓存在授权之后读取。
+6. **任务**：显式项目创建要求 active 项目角色 ≥ developer，`user_id` 只取认证主体；任务详情/申请/执行仅 owner。
+7. **管理员**：仍只接受 `X-Admin-Token`；JWT claims（含 admin 声明）、项目 owner、普通用户身份均不能访问。
+
+### 21.2 修改文件
+
+| 类型 | 文件 |
+|---|---|
+| 新增 | `app/core/oidc.py`、`app/services/authorization_service.py`、`migrations/versions/e3b8c1f4a2d7_add_user_external_subject.py`、`tests/unit/test_oidc_verifier.py`、`tests/unit/test_migration_external_subject.py`、`tests/integration/test_rest_auth_authz.py`、`tests/integration/test_user_subject_migration.py` |
+| 修改 | `app/core/config.py`、`app/core/security.py`、`app/api/deps.py`、`app/api/v1/{catalog,tasks,requests,approvals}.py`、`app/db/models/users.py`、`app/db/repositories/{users,projects,permissions}.py`、`app/schemas/catalog.py`、`pyproject.toml`、`docker-compose.yml`、`.env.example`、`README.md`、`docs/security-boundary.md`、`docs/technical-guide.md`、相关测试与 `tests/conftest.py` |
+| 未修改 | Agent 工作流/节点/策略、OPS-001 审批恢复协议与状态机、MCP Server 身份与工具授权、RAG/Celery/Redis/Milvus 业务实现、无关表结构、`docs/interview/**` |
+
+### 21.3 实际测试结果（2026-12-18）
+
+测试环境：临时 PostgreSQL 18（`127.0.0.1:15432`，scram-sha-256 强密码，自动执行 alembic head 含新迁移）+ 本机 Redis 7.2.5 临时 ACL 用户；仅使用 `opspilot_test` 库与 `opspilot-test:*` 前缀，测试后清理。
+
+| 命令/范围 | 结果 |
+|---|---|
+| `pytest tests/unit -q` | **402 passed** |
+| `pytest tests/integration -q`（排除两个迁移 DDL 文件） | **206 passed** |
+| 其中 `tests/integration/test_rest_auth_authz.py` | 22 passed |
+| 其中 `tests/integration/test_user_subject_migration.py` | 3 passed |
+| `ruff check app tests scripts migrations` | All checks passed |
+| `mypy app` | Success（107 source files） |
+
+未执行项：`test_data_integrity.py::test_migration_roundtrip_adds_member_index` 与 `test_migration_business_unique.py` 仍因沙箱内 `DROP DATABASE` 卡 `ProcSignalBarrier` 未运行（与 OPS-001/002 相同环境限制）；未启动任何容器。
+
+### 21.4 风险与边界
+
+1. `external_subject` 唯一索引允许多个 NULL；生产需在部署前为每个用户绑定 IdP `sub`，未绑定的令牌 401。
+2. JWKS 缓存为进程内缓存：多实例部署时各自维护 TTL/冷却，key rotation 在不同实例上存在秒级窗口差异。
+3. JWT 仅做资源服务器校验，不实现登录/注册/密码/用户中心/自建 IdP；不校验 token 的 scope/permission 声明（授权仍由本地项目成员关系决定）。
+4. IdP 不可用时，缓存中仍有未过期 key 的情况下会继续验签（可用性优先）；TTL 过期且刷新失败则 503。
+5. 迁移 downgrade 会删除 `external_subject` 列与唯一索引，已绑定的 IdP 映射会丢失，回滚前需备份。

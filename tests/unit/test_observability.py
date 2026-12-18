@@ -14,6 +14,7 @@ from app.observability.tracing import build_observation, trace_metadata
 def make_settings(**overrides: Any) -> Settings:
     base: dict[str, Any] = {
         "_env_file": None,
+        "auth_mode": "dev_header",
         "database_url": (
             "postgresql+asyncpg://opspilot:Kx8Qm3Vz7Rp2Lc6Nb9Wt4Hs1Jd5Gf0Ya"
             "@127.0.0.1:15432/db"

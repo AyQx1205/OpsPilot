@@ -16,8 +16,11 @@ name: opspilot
 
 x-app-env: &app-env
   APP_ENV: docker
-  # 可信头身份默认关闭；演示环境需在 .env 显式设置 ALLOW_HEADER_AUTH=true
-  ALLOW_HEADER_AUTH: ${ALLOW_HEADER_AUTH:-false}
+  # 认证模式必须显式选择；docker 环境只允许 oidc_jwt（dev_header 会被配置校验拒绝）
+  AUTH_MODE: ${AUTH_MODE:?AUTH_MODE is required (use oidc_jwt in docker)}
+  OIDC_ISSUER: ${OIDC_ISSUER:-}
+  OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
+  OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
   LOG_JSON: "true"
   # 安全密钥：留空时应用启动校验会失败（fail-closed），不提供弱默认值
   ADMIN_TOKEN: ${ADMIN_TOKEN:-}

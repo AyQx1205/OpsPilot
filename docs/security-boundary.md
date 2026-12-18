@@ -1,12 +1,12 @@
 # OpsPilot 身份认证边界与生产前置要求
 
-> 本文区分「当前开发态能力」与「生产部署前置要求」。当前实现不包含 JWT/OIDC、非对称签名和 `jti` 一次性拒绝名单。
+> 本文区分「当前开发态能力」与「生产部署前置要求」。REST 层已支持 OIDC JWT 资源服务器（`AUTH_MODE=oidc_jwt`）；MCP 用户令牌仍为对称 HMAC，且不做 `jti` 一次性拒绝名单。
 
 ## 1. 当前开发态能力
 
 | 能力 | 当前实现 | 性质 |
 |---|---|---|
-| 对外 API 用户身份 | 请求头 `X-User-Id` | **开发态简化**，不是真实认证 |
+| 对外 API 用户身份 | `AUTH_MODE=oidc_jwt`：Bearer JWT（验签 + iss/aud/exp/nbf/sub/kid）；`dev_header`：请求头 `X-User-Id` | 生产固定 `oidc_jwt`；`dev_header` 仅 local/test |
 | 管理员接口 | 请求头 `X-Admin-Token` + 环境变量 `ADMIN_TOKEN` | 开发态共享令牌 |
 | MCP 服务身份 | `Authorization: Bearer <MCP_SERVICE_TOKEN>` | 只证明调用方是 OpsPilot 主应用/Worker |
 | MCP 用户身份 | 工具入参 `actor_token`（HMAC-SHA256 短时令牌） | 开发态内部身份传递 |
@@ -18,8 +18,10 @@
 ### 1.1 用户令牌传递链路
 
 ```
-X-User-Id（开发态）
-  → FastAPI 解析 Principal
+Authorization: Bearer <JWT>（AUTH_MODE=oidc_jwt，验签后取 sub）
+  或 X-User-Id（AUTH_MODE=dev_header，仅 local/test）
+  → FastAPI 解析 Principal（external_subject 或 user_id）
+  → users.external_subject 映射本地活跃用户（OIDC 模式）
   → Task.user_id 落库
   → run_task 读取 Task.user_id
   → MCPToolClient 签发 actor_token（sub=user_id，tool=当前工具）
@@ -30,6 +32,19 @@ X-User-Id（开发态）
 
 令牌 claims：`sub`、`tool`、`iat`、`exp`、`jti`、`iss=opspilot-api`、`aud=opspilot-mcp`。
 令牌绑定工具名，读工具的令牌不能用于写工具。
+
+### 1.2 REST 认证与项目授权（OPS-003）
+
+| 控制 | 实现 | 边界 |
+|---|---|---|
+| 认证模式 | `AUTH_MODE` 必填，`oidc_jwt` / `dev_header` 互斥、互不回退；docker 禁止 `dev_header` | 缺失或非法模式启动失败，不静默降级 |
+| JWT 校验 | PyJWT + 非对称算法白名单；强制 `kid`、签名、`iss`、`aud`、`exp`、`nbf`、`sub` | 无效令牌 401；不解析未验签 claims |
+| JWKS 缓存 | TTL 缓存、未知 `kid` 单次强制刷新、刷新冷却；支持 key rotation | IdP 不可用且无可用 key → 503 `AUTH_UNAVAILABLE`；`jku`/`x5u` 一律忽略 |
+| 主体映射 | JWT `sub` → `users.external_subject`（可空、唯一） | 只映射活跃本地用户；不按 username/email 回退、不自动建用户 |
+| 项目授权 | `AuthorizationService` 统一成员关系/角色/对象归属/可见项目集合；SQL `IN` 收窄 | 对象详情不存在与无权访问同为 404 |
+| 任务边界 | 任务及其申请/执行子资源仅 owner | 同项目成员也不可见 |
+| 申请/审批读 | 项目成员可见 | 写审批仍走 OPS-001 领域命令 |
+| 管理员 | 仅 `X-Admin-Token` | JWT claims（含 admin 声明）、项目 owner、普通用户身份均不能访问 |
 
 ## 2. 当前 HMAC 共享密钥的信任边界
 
@@ -51,11 +66,11 @@ X-User-Id（开发态）
 
 | # | 前置要求 | 原因 |
 |---|---|---|
-| 1 | 将 API 的 `X-User-Id` 替换为 JWT/OIDC 等真实认证 | 当前请求头可被任意伪造，不能作为生产身份来源 |
+| 1 | 生产固定 `AUTH_MODE=oidc_jwt`，并配置 `OIDC_ISSUER`/`OIDC_AUDIENCE`/`OIDC_JWKS_URL` | `dev_header` 的请求头可被任意伪造；OIDC 模式完全忽略该头 |
 | 2 | 将对称 HMAC 替换为非对称签名（如 EdDSA/RS256） | 让 MCP Server 只持有公钥，失去伪造用户令牌的能力 |
 | 3 | MCP 通信启用 TLS（建议 mTLS） | 令牌与服务令牌目前在 JSON-RPC body / Header 中传输，明文网络可被截获 |
 | 4 | `MCP_SERVICE_TOKEN`、`MCP_USER_TOKEN_SECRET` 使用强随机值并放入密钥管理系统 | 禁止使用 `dev-mcp-token`、`dev-mcp-user-secret` 等开发默认值 |
-| 5 | 关闭 `ALLOW_HEADER_AUTH` | 生产不能接受可信头身份 |
+| 5 | 禁止使用 `AUTH_MODE=dev_header`（docker 环境配置校验会直接拒绝） | 生产不能接受可信头身份 |
 | 6 | 关闭工具入参 DEBUG 日志与请求体采集 | 防止 `actor_token` 进入日志/APM/Trace |
 | 7 | 为令牌设置短 TTL，并保证 API 与 MCP 时钟同步 | 当前不做 `jti` 一次性拒绝，TTL 是主要时间边界 |
 | 8 | 依赖写操作幂等键、已审批申请单消费和数据库唯一约束 | TTL 内令牌可重放；写操作不能只依赖令牌 |

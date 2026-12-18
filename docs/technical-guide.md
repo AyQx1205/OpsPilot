@@ -84,7 +84,8 @@ app/
 | 模块 | 关键文件 | 职责 | 对外契约 |
 |---|---|---|---|
 | 接入层 | `app/api/v1/tasks.py`、`approvals.py`、`requests.py`、`catalog.py`、`admin.py` | 参数校验、身份、分页、状态查询、审批决策、缓存失效 | REST + 统一错误结构 |
-| 统一身份 | `app/api/deps.py` | `X-User-Id` → `Principal`，并校验用户存在且启用；管理员令牌 | FastAPI 依赖 |
+| 统一身份 | `app/api/deps.py`、`app/core/{security,oidc}.py` | 按 `AUTH_MODE` 解析身份：OIDC JWT 验签 + `external_subject` 映射，或 local/test 的 `X-User-Id`；管理员令牌独立 | FastAPI 依赖 |
+| 项目授权 | `app/services/authorization_service.py` | 成员关系、角色、对象归属、可见项目集合；SQL 侧收窄查询 | `AuthorizationService` |
 | Agent Runtime | `app/agent/graph.py`、`nodes/*`、`runner.py` | 12 节点状态机、条件边、中断恢复、状态落库 | `run_task` / `resume_*` |
 | LLM 适配 | `app/agent/llm/{base,rule_based,openai_compat,factory}.py` | 结构化输出；规则实现保证测试确定性，兼作线上降级 | `LLMClient.structured` |
 | 策略引擎 | `app/services/policy_engine.py` | 6 条确定性规则 + 风险分级 + fail-closed 聚合 | 纯函数 `evaluate()` |
@@ -309,6 +310,10 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 | `DATABASE_URL` / `REDIS_URL` | 兼容覆盖入口 | 显式给出时优先；密码必须自行 percent-encode 且通过强校验 |
 | `ADMIN_TOKEN` / `MCP_SERVICE_TOKEN` / `MCP_USER_TOKEN_SECRET` | 五类凭证中的三类 | 任何环境都必须为非默认强值（≥32 位、≥8 种不同字符，不含空白/控制字符） |
 | `POSTGRES_PASSWORD` / `REDIS_PASSWORD` | 五类凭证中的两类 | 原始密码可含 `@ : / ? # % + =` 等特殊字符，组件变量由程序自动编码；同样需满足 ≥32 位、≥8 种不同字符 |
+| `AUTH_MODE` | REST 认证模式 | **必填**：`oidc_jwt`（生产，忽略 `X-User-Id`）或 `dev_header`（仅 local/test） |
+| `OIDC_ISSUER` / `OIDC_AUDIENCE` / `OIDC_JWKS_URL` | OIDC 资源服务器参数 | `oidc_jwt` 时必填；JWKS 只取该地址，`jku`/`x5u` 忽略 |
+| `OIDC_ALGORITHMS` | 非对称算法白名单 | 默认 RS/ES/PS；`none`、`HS*` 会被拒绝 |
+| `OIDC_JWKS_TTL_SECONDS` / `OIDC_JWKS_REFRESH_COOLDOWN_SECONDS` | JWKS 缓存与刷新冷却 | 默认 300 / 30；未知 kid 单次刷新，支持 key rotation |
 | `TASK_TRIGGER` | `inline` / `celery` | 默认 inline；compose 内为 celery |
 | `APPROVAL_SCAN_SECONDS` | beat 扫描间隔 | 默认 300，最小 30 |
 | `BUSINESS_TIMEZONE` | 变更窗口时区 | 默认 `Asia/Shanghai`（需要 `tzdata`） |
@@ -374,7 +379,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 
 ### 9.4 已知限制（如实记录）
 
-1. 身份为开发态 `X-User-Id` 头，生产需替换 JWT/OIDC。
+1. REST 认证已支持 OIDC JWT（`AUTH_MODE=oidc_jwt`）；`dev_header` 仅为 local/test 的开发态方案。JWT 主体需预先在 `users.external_subject` 绑定，不自动建用户。
 2. 真实 LLM（OpenAI 兼容）与 Langfuse 云端未联调（无 key），仅验证规则实现与降级路径。
 3. Milvus Lite 单进程文件锁；多进程同时检索会降级为 BM25。
 4. 审批是"整单"粒度，不支持部分通过、转交、加签。

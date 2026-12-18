@@ -73,8 +73,9 @@ def _settings(url: str) -> Settings:
     return Settings(
         _env_file=None,
         app_env=AppEnv.TEST,
+        auth_mode="dev_header",
         database_url=url,
-        redis_url="redis://:TestOnly-Redis-Password-2026@127.0.0.1:16379/0",
+        redis_url="redis://:Vq3Zp8Km2Xr7Nc4Wb9Lt1Hs5Jd6Gf0Ya@127.0.0.1:16379/0",
         redis_key_prefix="opspilot-migration-test",
         db_pool_size=2,
         db_max_overflow=0,

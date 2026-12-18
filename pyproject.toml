@@ -30,6 +30,8 @@ dependencies = [
     "pymilvus>=2.5,<3.0",
     "milvus-lite>=3.0,<4.0",
     "mcp>=1.9,<2.0",
+    # REST 资源服务器校验 OIDC JWT（非对称签名）
+    "pyjwt[crypto]>=2.9,<3.0",
     # 观测：无 key 时自动降级为空实现
     "langfuse>=3.0,<4.0",
     # 变更窗口按业务时区判定，Windows 无系统 tzdata，需显式声明

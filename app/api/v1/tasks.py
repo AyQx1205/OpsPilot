@@ -30,16 +30,15 @@ from app.core.errors import (
     ServiceUnavailableError,
 )
 from app.core.redis import RedisClient
-from app.db.models.enums import TaskStatus
+from app.db.models.enums import TaskStatus, UserRole
 from app.db.models.users import User
 from app.db.models.workflow import Task
-from app.db.repositories.projects import MemberRepository, ProjectRepository
+from app.db.repositories.projects import ProjectRepository
 from app.db.repositories.workflow import (
     ExecutionRepository,
     OpRequestRepository,
     TaskRepository,
 )
-from app.mcp.server.guard import member_project_ids
 from app.schemas.common import Page, PageParams
 from app.schemas.workflow import (
     ClarifyRequest,
@@ -49,6 +48,7 @@ from app.schemas.workflow import (
     TaskRead,
 )
 from app.services import idempotency_service
+from app.services.authorization_service import AuthorizationService
 from app.services.task_dispatch import enqueue_clarify, enqueue_run, mark_task_failed
 
 logger = logging.getLogger(__name__)
@@ -111,12 +111,16 @@ async def create_task(
     if payload.project_id is not None:
         if await ProjectRepository(session).get(payload.project_id) is None:
             raise NotFoundError(f"项目 {payload.project_id} 不存在")
-        # 只允许项目成员提交任务，避免在他人项目下产生申请与副作用
-        if await MemberRepository(session).role_of(payload.project_id, user.id) is None:
+        # 非成员 403 PROJECT_FORBIDDEN；角色不足 developer 同样拒绝（403）
+        try:
+            await AuthorizationService(session).require_role(
+                user.id, payload.project_id, UserRole.DEVELOPER
+            )
+        except NotFoundError:
             raise ForbiddenError(
                 f"用户 {user.id} 不是项目 {payload.project_id} 的成员",
                 code="PROJECT_FORBIDDEN",
-            )
+            ) from None
 
     task = Task(
         id=uuid.uuid4(),
@@ -178,13 +182,8 @@ async def create_task(
 
 @router.get("/tasks/{task_id}", response_model=TaskRead, summary="查询任务状态")
 async def get_task(task_id: uuid.UUID, session: SessionDep, user: UserDep) -> TaskRead:
-    task = await TaskRepository(session).get(task_id)
-    if task is None:
-        raise NotFoundError(f"任务 {task_id} 不存在")
-    if task.user_id != user.id:
-        member_projects = set(await member_project_ids(session, user.id))
-        if task.project_id not in member_projects:
-            raise NotFoundError(f"任务 {task_id} 不存在")
+    # 任务及其子资源仅申请人本人可见
+    task = await AuthorizationService(session).require_task_owner(user.id, task_id)
     return TaskRead.model_validate(task)
 
 
@@ -202,9 +201,7 @@ async def clarify_task(
     settings: SettingsDep,
     user: UserDep,
 ) -> TaskRead:
-    task = await TaskRepository(session).get(task_id)
-    if task is None or task.user_id != user.id:
-        raise NotFoundError(f"任务 {task_id} 不存在")
+    task = await AuthorizationService(session).require_task_owner(user.id, task_id)
     if task.status != TaskStatus.WAITING_INPUT:
         raise ConflictError(
             f"任务 {task_id} 当前状态为 {task.status.value}，不能补充参数",
@@ -232,9 +229,7 @@ async def list_task_requests(
     page: PageDep,
     user: UserDep,
 ) -> Page[OpRequestRead]:
-    task = await TaskRepository(session).get(task_id)
-    if task is None or task.user_id != user.id:
-        raise NotFoundError(f"任务 {task_id} 不存在")
+    await AuthorizationService(session).require_task_owner(user.id, task_id)
     rows, total = await OpRequestRepository(session).list(
         task_id=task_id, limit=page.limit, offset=page.offset
     )
@@ -257,9 +252,7 @@ async def list_task_executions(
     page: PageDep,
     user: UserDep,
 ) -> Page[ExecutionRead]:
-    task = await TaskRepository(session).get(task_id)
-    if task is None or task.user_id != user.id:
-        raise NotFoundError(f"任务 {task_id} 不存在")
+    await AuthorizationService(session).require_task_owner(user.id, task_id)
     rows = list(await ExecutionRepository(session).list_by_task(task_id))
     window = rows[page.offset : page.offset + page.limit]
     return Page(

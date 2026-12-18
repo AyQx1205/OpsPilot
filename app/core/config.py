@@ -241,6 +241,29 @@ class AppEnv(StrEnum):
     TEST = "test"
 
 
+class AuthMode(StrEnum):
+    """REST 认证模式：两种模式互斥，不允许自动降级或混用。"""
+
+    OIDC_JWT = "oidc_jwt"
+    DEV_HEADER = "dev_header"
+
+
+# OIDC 允许的非对称签名算法（显式白名单，禁止 none / HS*）
+ASYMMETRIC_ALGORITHMS: frozenset[str] = frozenset(
+    {
+        "RS256",
+        "RS384",
+        "RS512",
+        "ES256",
+        "ES384",
+        "ES512",
+        "PS256",
+        "PS384",
+        "PS512",
+    }
+)
+
+
 class LLMMode(StrEnum):
     RULE = "rule"
     OPENAI = "openai"
@@ -305,8 +328,22 @@ class Settings(BaseSettings):
     # ------------------------------ 安全 ------------------------------
     # 无可用默认值：任何环境都必须显式配置强凭证
     admin_token: SecretStr = Field(default=SecretStr(""))
-    # 是否接受可信请求头 X-User-Id（开发态简化方案）；docker 环境必须显式声明
-    allow_header_auth: bool = True
+    # 认证模式：必须显式设置，没有默认值；两种模式互斥、互不回退
+    # - oidc_jwt：仅接受 OIDC JWT，完全忽略 X-User-Id
+    # - dev_header：仅接受 X-User-Id，且只允许 local/test 环境显式启用
+    auth_mode: AuthMode | None = None
+
+    # ------------------------------ OIDC JWT 资源服务器 ------------------------------
+    oidc_issuer: str = ""
+    oidc_audience: str = ""
+    oidc_jwks_url: str = ""
+    # 强制非对称算法白名单（禁止 none / HS*）
+    oidc_algorithms: str = "RS256,RS384,RS512,ES256,ES384,ES512,PS256,PS384,PS512"
+    # JWKS 缓存 TTL、未知 kid 强制刷新的冷却时间、IdP 请求超时、时间偏移容忍
+    oidc_jwks_ttl_seconds: int = Field(default=300, ge=1, le=86400)
+    oidc_jwks_refresh_cooldown_seconds: int = Field(default=30, ge=0, le=3600)
+    oidc_http_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    oidc_leeway_seconds: int = Field(default=30, ge=0, le=300)
 
     # ------------------------------ LLM ------------------------------
     llm_mode: LLMMode = LLMMode.RULE
@@ -417,19 +454,39 @@ class Settings(BaseSettings):
             except ValueError as exc:
                 errors.append(str(exc))
 
-        if self.app_env is AppEnv.DOCKER and "allow_header_auth" not in self.model_fields_set:
+        if self.auth_mode is None:
             errors.append(
-                "docker 环境必须显式声明 ALLOW_HEADER_AUTH=true/false，禁止依赖默认值"
+                "AUTH_MODE 必须显式设置（oidc_jwt 或 dev_header），禁止静默降级"
             )
+        elif self.auth_mode is AuthMode.DEV_HEADER and self.app_env is AppEnv.DOCKER:
+            errors.append(
+                "docker 环境禁止 AUTH_MODE=dev_header；请使用 oidc_jwt 并配置 OIDC_*"
+            )
+        elif self.auth_mode is AuthMode.OIDC_JWT:
+            for name, value in (
+                ("OIDC_ISSUER", self.oidc_issuer),
+                ("OIDC_AUDIENCE", self.oidc_audience),
+                ("OIDC_JWKS_URL", self.oidc_jwks_url),
+            ):
+                try:
+                    _require_non_empty(name, value)
+                except ValueError as exc:
+                    errors.append(str(exc))
+            if self.oidc_jwks_url and not self.oidc_jwks_url.startswith(
+                ("https://", "http://")
+            ):
+                errors.append("OIDC_JWKS_URL 必须是 http(s) 地址")
+            algorithms = self.oidc_algorithm_list
+            invalid = [alg for alg in algorithms if alg not in ASYMMETRIC_ALGORITHMS]
+            if not algorithms:
+                errors.append("OIDC_ALGORITHMS 不能为空，必须声明非对称算法白名单")
+            elif invalid:
+                errors.append(
+                    "OIDC_ALGORITHMS 只允许非对称算法：" + ", ".join(sorted(invalid))
+                )
 
         if errors:
             raise ValueError("凭证/配置校验失败：" + "；".join(errors))
-        if self.app_env is AppEnv.DOCKER and self.allow_header_auth:
-            # 演示用途必须显式开启；生产部署应关闭并接入真实鉴权
-            logger.warning(
-                "security.header_auth_enabled",
-                extra={"event": "security", "app_env": self.app_env.value},
-            )
         return self
 
     @field_validator("log_level")
@@ -489,6 +546,20 @@ class Settings(BaseSettings):
     def psycopg_database_url(self) -> str:
         """LangGraph checkpointer 用的 psycopg DSN；组件方式同样按 URI 规则 percent-encode。"""
         return render_database_uri(self.sqlalchemy_database_url, drivername="postgresql")
+
+    @property
+    def oidc_algorithm_list(self) -> list[str]:
+        """解析后的算法白名单（去重、去空白、保持声明顺序）。"""
+        seen: dict[str, None] = {}
+        for item in self.oidc_algorithms.split(","):
+            value = item.strip().upper()
+            if value:
+                seen.setdefault(value, None)
+        return list(seen)
+
+    @property
+    def uses_oidc(self) -> bool:
+        return self.auth_mode is AuthMode.OIDC_JWT
 
     @property
     def langfuse_enabled(self) -> bool:

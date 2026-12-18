@@ -1,12 +1,13 @@
-"""配置中心与凭证强校验单测。
+"""配置中心、凭证强校验与认证模式单测。
 
 覆盖：五类凭证缺失/弱值/历史默认值矩阵、强值成功、特殊字符 URL 构造、
-SecretStr 脱敏、MCP_SERVICE_TOKEN 必需、显式 URL 兼容，以及 docker 环境的
-显式裸头身份开关要求。所有用例都不读取工作区 .env。
+SecretStr 脱敏、MCP_SERVICE_TOKEN 必需、显式 URL 兼容，以及 AUTH_MODE
+（oidc_jwt / dev_header）的强制显式配置与互斥规则。所有用例都不读取工作区 .env。
 """
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -14,17 +15,35 @@ from urllib.parse import quote, unquote, urlsplit
 import pytest
 from pydantic import SecretStr, ValidationError
 from sqlalchemy.engine import make_url
+from starlette.requests import Request
 
 from app.api.deps import get_principal
 from app.core.config import (
     AppEnv,
+    AuthMode,
     LLMMode,
     Settings,
     get_settings,
     validate_secret,
 )
-from app.core.errors import ForbiddenError, UnauthorizedError
+from app.core.errors import BadRequestError, ForbiddenError, UnauthorizedError
 from app.core.security import ensure_admin_token, parse_principal
+
+
+def make_request(headers: dict[str, str]) -> Request:
+    """构造最小 Starlette 请求，供依赖函数直接调用。"""
+    raw_headers = [
+        (name.lower().encode("latin-1"), value.encode("latin-1"))
+        for name, value in headers.items()
+    ]
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": raw_headers,
+        "query_string": b"",
+    }
+    return Request(scope)
 
 STRONG_APP_CREDENTIALS: dict[str, Any] = {
     "admin_token": "Zq7Rm2Xv9Kp4Lw8Nc3Vb6Ht1Js5Gd0Fy",
@@ -83,6 +102,7 @@ NO_ENV_DIRECTORY = PROJECT_ROOT / "docker"  # 该目录下没有 .env，避免�
 def build_settings(**overrides: Any) -> Settings:
     base: dict[str, Any] = {
         "_env_file": None,
+        "auth_mode": AuthMode.DEV_HEADER,
         **STRONG_APP_CREDENTIALS,
         **STRONG_COMPONENTS,
     }
@@ -112,7 +132,7 @@ def test_defaults_applied() -> None:
     assert settings.approval_ttl_hours == 24
     assert settings.max_clarify_rounds == 2
     assert settings.langfuse_enabled is False
-    assert settings.allow_header_auth is True
+    assert settings.auth_mode is AuthMode.DEV_HEADER
     assert settings.mcp_user_token_ttl_seconds == 300
     # 五类凭证的声明默认值为空，不存在可用的弱默认值
     for field_name in (
@@ -379,6 +399,7 @@ def test_explicit_urls_are_accepted_without_component_passwords() -> None:
     )
     settings = Settings(
         _env_file=None,
+        auth_mode=AuthMode.DEV_HEADER,
         **STRONG_APP_CREDENTIALS,
         database_url=pg_url,
         redis_url=redis_url,
@@ -423,44 +444,108 @@ def test_admin_token_requires_exact_match() -> None:
         ensure_admin_token(None, "s3cret")
 
 
-def test_docker_requires_explicit_header_auth_flag() -> None:
-    with pytest.raises(ValidationError, match="ALLOW_HEADER_AUTH"):
-        build_settings(app_env="docker")
+# ------------------------------ 认证模式 ------------------------------
+
+
+def test_auth_mode_is_required() -> None:
+    with pytest.raises(ValidationError, match="AUTH_MODE"):
+        build_settings(auth_mode=None)
+
+
+def test_dev_header_mode_is_allowed_only_in_local_or_test() -> None:
+    assert (
+        build_settings(app_env="local", auth_mode="dev_header").auth_mode
+        is AuthMode.DEV_HEADER
+    )
+    assert (
+        build_settings(app_env="test", auth_mode="dev_header").auth_mode
+        is AuthMode.DEV_HEADER
+    )
+
+    with pytest.raises(ValidationError, match="dev_header"):
+        build_settings(app_env="docker", auth_mode="dev_header")
+
+
+def test_unknown_auth_mode_rejected() -> None:
+    with pytest.raises(ValidationError, match="oidc_jwt"):
+        build_settings(auth_mode="jwt")
+
+
+OIDC_ENV: dict[str, str] = {
+    "oidc_issuer": "https://idp.example.com/",
+    "oidc_audience": "opspilot-api",
+    "oidc_jwks_url": "https://idp.example.com/.well-known/jwks.json",
+}
+
+
+def test_oidc_mode_requires_complete_configuration() -> None:
+    for missing, name in (
+        ("oidc_issuer", "OIDC_ISSUER"),
+        ("oidc_audience", "OIDC_AUDIENCE"),
+        ("oidc_jwks_url", "OIDC_JWKS_URL"),
+    ):
+        env = {**OIDC_ENV, missing: ""}
+        with pytest.raises(ValidationError, match=name):
+            build_settings(auth_mode="oidc_jwt", **env)
+
+    settings = build_settings(auth_mode="oidc_jwt", **OIDC_ENV)
+    assert settings.uses_oidc is True
+
+
+def test_oidc_symmetric_or_none_algorithms_rejected() -> None:
+    for algorithms in ("HS256", "RS256,HS256", "none", ""):
+        with pytest.raises(ValidationError, match="OIDC_ALGORITHMS"):
+            build_settings(
+                auth_mode="oidc_jwt", oidc_algorithms=algorithms, **OIDC_ENV
+            )
+
+    settings = build_settings(auth_mode="oidc_jwt", **OIDC_ENV)
+    assert "RS256" in settings.oidc_algorithm_list
+
+
+def test_oidc_algorithm_list_is_normalized() -> None:
+    settings = build_settings(
+        auth_mode="oidc_jwt", oidc_algorithms=" rs256 , ES256 ,RS256,", **OIDC_ENV
+    )
+    assert settings.oidc_algorithm_list == ["RS256", "ES256"]
 
 
 def test_docker_rejects_weak_credentials_like_every_other_env() -> None:
     with pytest.raises(ValidationError, match="ADMIN_TOKEN"):
-        build_settings(
-            app_env="docker", admin_token="dev-admin-token", allow_header_auth=False
-        )
+        build_settings(app_env="docker", admin_token="dev-admin-token", **OIDC_ENV)
     with pytest.raises(ValidationError, match="MCP_USER_TOKEN_SECRET"):
         build_settings(
             app_env="docker",
             mcp_user_token_secret="dev-mcp-user-secret",
-            allow_header_auth=False,
+            **OIDC_ENV,
         )
 
 
-def test_docker_can_explicitly_opt_in_to_header_auth() -> None:
-    settings = build_settings(
-        app_env="docker",
-        allow_header_auth=True,
-    )
-
-    assert settings.allow_header_auth is True
-    assert settings.admin_token.get_secret_value() == STRONG_APP_CREDENTIALS["admin_token"]
+# ------------------------------ Principal 解析 ------------------------------
 
 
-def test_header_auth_can_be_disabled() -> None:
+def test_parse_principal_rejects_missing_or_invalid_header() -> None:
     with pytest.raises(UnauthorizedError):
-        parse_principal("1", allow_header_auth=False)
+        parse_principal(None)
+    with pytest.raises(UnauthorizedError):
+        parse_principal("  ")
+    with pytest.raises(BadRequestError):
+        parse_principal("abc")
+    with pytest.raises(BadRequestError):
+        parse_principal("0")
 
     assert parse_principal("1").user_id == 1
 
 
-def test_dependency_passes_header_auth_setting() -> None:
-    """FastAPI 依赖必须把配置开关传给解析函数，而不是永远放行。"""
-    with pytest.raises(UnauthorizedError):
-        get_principal(build_settings(allow_header_auth=False), "1")
+def test_principal_from_dev_header_request() -> None:
+    settings = build_settings(auth_mode="dev_header")
+    principal = asyncio.run(get_principal(settings, make_request({"X-User-Id": "7"})))
+    assert principal.user_id == 7
+    assert principal.auth_method == "dev_header"
 
-    assert get_principal(build_settings(), "1").user_id == 1
+
+def test_oidc_mode_ignores_header_identity() -> None:
+    """OIDC 模式下伪造 X-User-Id 不会产生身份（缺少 Bearer 一律 401）。"""
+    settings = build_settings(auth_mode="oidc_jwt", **OIDC_ENV)
+    with pytest.raises(UnauthorizedError):
+        asyncio.run(get_principal(settings, make_request({"X-User-Id": "1"})))

@@ -18,12 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_app_settings, get_session, pagination, require_user
 from app.core.config import Settings
-from app.core.errors import NotFoundError, ServiceUnavailableError
+from app.core.errors import ServiceUnavailableError
 from app.db.models.enums import ApprovalStatus
 from app.db.models.users import User
-from app.db.repositories.projects import MemberRepository
-from app.db.repositories.workflow import ApprovalRepository, OpRequestRepository
-from app.mcp.server.guard import member_project_ids
+from app.db.repositories.workflow import ApprovalRepository
 from app.schemas.common import Page, PageParams
 from app.schemas.workflow import (
     ApprovalDecisionRequest,
@@ -31,6 +29,7 @@ from app.schemas.workflow import (
     ApprovalRead,
 )
 from app.services import workflow_service as wf
+from app.services.authorization_service import AuthorizationService
 from app.services.task_dispatch import enqueue_resume, mark_task_failed
 
 router = APIRouter(tags=["approval"], dependencies=[Depends(require_user)])
@@ -50,7 +49,7 @@ async def list_approvals(
     approval_status: StatusQuery = None,
     task_id: Annotated[uuid.UUID | None, Query()] = None,
 ) -> Page[ApprovalRead]:
-    project_ids = await member_project_ids(session, user.id)
+    project_ids = await AuthorizationService(session).visible_project_ids(user.id)
     if not project_ids:
         return Page(items=[], total=0, limit=page.limit, offset=page.offset)
     rows, total = await ApprovalRepository(session).list(
@@ -72,12 +71,9 @@ async def list_approvals(
 async def get_approval(
     approval_id: int, session: SessionDep, user: UserDep
 ) -> ApprovalRead:
-    approval = await ApprovalRepository(session).get(approval_id)
-    if approval is None:
-        raise NotFoundError(f"审批单 {approval_id} 不存在")
-    request = await OpRequestRepository(session).get(approval.request_id)
-    if request is None or await MemberRepository(session).role_of(request.project_id, user.id) is None:
-        raise NotFoundError(f"审批单 {approval_id} 不存在")
+    approval = await AuthorizationService(session).require_approval_member(
+        user.id, approval_id
+    )
     return ApprovalRead.model_validate(approval)
 
 

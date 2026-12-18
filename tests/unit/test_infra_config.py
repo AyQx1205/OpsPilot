@@ -39,6 +39,7 @@ def _clean_config_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def _settings(**overrides: Any) -> Settings:
     base: dict[str, Any] = {
         "_env_file": None,
+        "auth_mode": "dev_header",
         "admin_token": TEST_ADMIN_TOKEN,
         "mcp_service_token": TEST_MCP_SERVICE_TOKEN,
         "mcp_user_token_secret": TEST_MCP_USER_TOKEN_SECRET,

@@ -21,7 +21,7 @@ from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 from sqlalchemy.engine import make_url
 
-from app.core.config import AppEnv, Settings
+from app.core.config import AppEnv, AuthMode, Settings
 from app.db.models.enums import (
     ApprovalStatus,
     RequestStatus,
@@ -66,6 +66,7 @@ TEST_REDIS_URL = os.getenv(
 # 覆盖工作区 .env 中的旧配置，保证这些调用也拿到强凭证并指向测试服务。
 os.environ.update(
     {
+        "AUTH_MODE": AuthMode.DEV_HEADER.value,
         "ADMIN_TOKEN": TEST_ADMIN_TOKEN,
         "MCP_SERVICE_TOKEN": TEST_MCP_SERVICE_TOKEN,
         "MCP_USER_TOKEN_SECRET": TEST_MCP_USER_TOKEN_SECRET,
@@ -145,6 +146,7 @@ def settings(database_url: str) -> Settings:
     return Settings(
         _env_file=None,
         app_env=AppEnv.TEST,
+        auth_mode=AuthMode.DEV_HEADER,
         admin_token=TEST_ADMIN_TOKEN,
         mcp_service_token=TEST_MCP_SERVICE_TOKEN,
         mcp_user_token_secret=TEST_MCP_USER_TOKEN_SECRET,

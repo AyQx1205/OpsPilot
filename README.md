@@ -283,9 +283,36 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `ADMIN_TOKEN` | 空 | 管理接口令牌（请求头 `X-Admin-Token`）。必须为至少 32 位、8 种以上不同字符的随机强凭证，缺失或弱值启动失败 |
-| `ALLOW_HEADER_AUTH` | `true` | 是否接受可信头 `X-User-Id`（开发态简化方案）。Docker 环境必须显式声明 |
+| `AUTH_MODE` | **必填** | `oidc_jwt` 或 `dev_header`，没有默认值，两种模式互斥且不会自动降级 |
 
-### 7.4 LLM 与向量
+### 7.4 认证模式与 OIDC
+
+**`AUTH_MODE` 是 REST 认证的唯一开关：**
+
+| 模式 | 行为 | 允许环境 |
+|---|---|---|
+| `oidc_jwt` | 只接受 `Authorization: Bearer <JWT>`；**完全忽略 `X-User-Id`**；JWT `sub` 通过 `users.external_subject` 映射本地活跃用户 | 所有环境（生产/CI 唯一选择） |
+| `dev_header` | 只接受 `X-User-Id`；不解析 `Authorization` | 仅 `APP_ENV=local/test`；docker 环境启动失败 |
+
+管理员 `X-Admin-Token` 与上述模式无关：JWT claims、项目 owner、普通用户身份都不能访问 `/api/v1/admin/*`。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `OIDC_ISSUER` | 空 | `AUTH_MODE=oidc_jwt` 时必填，精确匹配 token 的 `iss` |
+| `OIDC_AUDIENCE` | 空 | 必填，token `aud` 必须包含该值 |
+| `OIDC_JWKS_URL` | 空 | 必填，必须是 http(s)；**只信任该地址**，token 中的 `jku`/`x5u` 一律忽略 |
+| `OIDC_ALGORITHMS` | `RS256,...PS512` | 非对称算法白名单；`none` 与 `HS*` 会被配置校验拒绝 |
+| `OIDC_JWKS_TTL_SECONDS` | `300` | JWKS 缓存 TTL，过期后自动刷新（支持 key rotation） |
+| `OIDC_JWKS_REFRESH_COOLDOWN_SECONDS` | `30` | 未知 `kid` 强制刷新的冷却时间，防止被未知 kid 打爆 IdP |
+| `OIDC_HTTP_TIMEOUT_SECONDS` | `5` | 拉取 JWKS 的超时 |
+| `OIDC_LEEWAY_SECONDS` | `30` | `exp` / `nbf` 时钟偏移容忍 |
+
+JWT 校验要求：非对称算法白名单、`kid` 必须存在、签名有效、`iss`/`aud` 精确匹配、
+`exp`/`nbf`/`sub` 必须存在且有效。无效令牌返回 `401 UNAUTHORIZED`；IdP 不可用且
+本地没有可用 key 时返回 `503 AUTH_UNAVAILABLE`，**绝不回退到 Header**。
+本地用户映射只按 `users.external_subject` 精确匹配，不按 username/email 回退、不自动建用户。
+
+### 7.5 LLM 与向量
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -302,7 +329,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 
 > 注意：环境变量名**不能**使用 `MILVUS_URI`——`pymilvus` 会在 import 期自动读取它并按 HTTP 地址解析，传本地文件路径会直接报错。
 
-### 7.5 MCP
+### 7.6 MCP
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -312,7 +339,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | `MCP_USER_TOKEN_TTL_SECONDS` | `300` | 用户令牌有效期（30–3600 秒） |
 | `MCP_TIMEOUT_SECONDS` | `10` | MCP 调用超时 |
 
-### 7.6 策略、审批与工作流
+### 7.7 策略、审批与工作流
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -322,7 +349,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | `BUSINESS_TIMEZONE` | `Asia/Shanghai` | 变更窗口判定时区 |
 | `AGENT_RECURSION_LIMIT` | `25` | 单次图执行节点跳转上限，防条件边死循环 |
 
-### 7.7 异步任务与缓存
+### 7.8 异步任务与缓存
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -334,7 +361,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | `MEMBER_CACHE_TTL_SECONDS` | `30` | 项目成员缓存 TTL；`0` 表示停用 |
 | `PROJECT_CACHE_TTL_SECONDS` | `60` | 项目详情缓存 TTL；`0` 表示停用 |
 
-### 7.8 仅 Docker Compose 使用
+### 7.9 仅 Docker Compose 使用
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -344,17 +371,17 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | `API_PORT` / `MCP_PORT` / `MILVUS_PORT` | `8000` / `8001` / `19530` | **仅 dev overlay** 的 `127.0.0.1` 端口映射 |
 | `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` | 空 | 仅 `--profile milvus` 需要；启用后容器启动会校验非空，不再有 `minioadmin` 弱默认值 |
 
-### 7.9 环境差异与强制校验
+### 7.10 环境差异与强制校验
 
 | 行为 | `local` | `test` | `docker` |
 |---|---|---|---|
 | 五类凭证（ADMIN / MCP_SERVICE / MCP_USER / Postgres / Redis） | **全部必填且强校验** | **全部必填且强校验** | **全部必填且强校验** |
 | 历史默认值（`dev-admin-token`、`dev-mcp-token`、`dev-mcp-user-secret`、`opspilot` 等） | 拒绝 | 拒绝 | 拒绝 |
 | 测试环境自动注入弱令牌 | — | **已删除** | — |
-| `ALLOW_HEADER_AUTH` | 默认开启 | 默认开启 | **必须显式声明** `true`/`false` |
-| 裸头身份 | 允许（开发态） | 允许（测试） | 由 `ALLOW_HEADER_AUTH` 决定 |
+| `AUTH_MODE` | 必填，允许 `dev_header`/`oidc_jwt` | 必填，通常 `dev_header` | **必填且只能是 `oidc_jwt`**；`dev_header` 会被拒绝 |
+| 裸头身份 | `AUTH_MODE=dev_header` 时允许 | 同左 | 不允许（OIDC 模式完全忽略 `X-User-Id`） |
 
-五类凭证缺失、过短（< 32 位）、不同字符少于 8 种、含空白/换行/控制字符，或命中历史默认值/常见可猜测模式（如 `password12345678`、`abcdefghijklmnop`、`Admin-Token-2026!` 及其变体）时，`Settings` 校验失败并只报告变量名与规则、不回显值。不强制大小写与符号组合：hex、base64、URL-safe 随机 token 均可通过。`SecretStr` 字段在 repr、异常与健康响应中均被脱敏。生产部署前还应关闭 `ALLOW_HEADER_AUTH` 并接入真实鉴权（详见 [docs/security-boundary.md](docs/security-boundary.md)）。
+五类凭证缺失、过短（< 32 位）、不同字符少于 8 种、含空白/换行/控制字符，或命中历史默认值/常见可猜测模式（如 `password12345678`、`abcdefghijklmnop`、`Admin-Token-2026!` 及其变体）时，`Settings` 校验失败并只报告变量名与规则、不回显值。不强制大小写与符号组合：hex、base64、URL-safe 随机 token 均可通过。`SecretStr` 字段在 repr、异常与健康响应中均被脱敏。生产部署必须使用 `AUTH_MODE=oidc_jwt` 并配置完整的 OIDC 资源服务器参数（详见 [docs/security-boundary.md](docs/security-boundary.md)）。
 
 ## 8. 使用示例
 
@@ -583,6 +610,13 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres re
 # 1) 生成强密钥（拒绝覆盖已有 .env，且不回显密钥）
 .\.venv\Scripts\python.exe scripts\generate_env.py
 
+# 1.1) 容器部署必须选择 OIDC 模式并配置资源服务器参数：
+#      AUTH_MODE=oidc_jwt
+#      OIDC_ISSUER=https://<idp>/
+#      OIDC_AUDIENCE=<api audience>
+#      OIDC_JWKS_URL=https://<idp>/.well-known/jwks.json
+#      （dev_header 在 APP_ENV=docker 下会被配置校验拒绝）
+
 # 2) 启动完整栈（migrate 会自动执行迁移；不发布任何宿主机端口）
 docker compose up -d --build
 
@@ -603,6 +637,14 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 
 **从旧环境迁移**
 
+0. **认证模式迁移**：旧版本使用 `ALLOW_HEADER_AUTH`；新版本改为 `AUTH_MODE`。
+   生产/容器设为 `oidc_jwt`，并为每个本地用户绑定 IdP 的 `sub`：
+
+   ```sql
+   UPDATE users SET external_subject = '<idp-sub>' WHERE id = <local-user-id>;
+   ```
+
+   未绑定 `external_subject` 的令牌会被 401 拒绝；系统不会按 username/email 自动匹配，也不会自动建用户。
 1. **先备份原 `.env`**：`Copy-Item .env .env.backup-<日期>`（或 `cp .env .env.backup-<日期>`）并确认备份可用；**不要直接删除或覆盖**用户现有的 `.env`。
 2. **生成到新路径**：`scripts/generate_env.py` 拒绝覆盖已有文件，因此先生成到临时文件：
 
@@ -629,7 +671,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 - `docker compose ps` 确认 `migrate` 为 `exited (0)`，其余服务为 `healthy`。
 - API 与 MCP 均暴露健康检查；`beat` 依赖 Redis，worker 依赖 PostgreSQL / Redis / MCP。
 - 数据卷：`pgdata`、`redisdata`、`appdata`（BM25 与 Milvus Lite，api/worker 共享）。
-- 生产环境还应：关闭 `ALLOW_HEADER_AUTH`、在网关层补限流与 TLS、为 Milvus 使用 standalone 或托管实例；`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` 使用强随机值。
+- 生产环境还应：设置 `AUTH_MODE=oidc_jwt` 并配置完整 OIDC 参数、在网关层补限流与 TLS、为 Milvus 使用 standalone 或托管实例；`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` 使用强随机值。
 
 ## 16. 评测
 
@@ -648,7 +690,7 @@ python scripts\eval_retrieval.py    # 检索 hit@3 / MRR
 
 | 边界 | 当前实现 | 生产要求 |
 |---|---|---|
-| 用户 → API | `X-User-Id` 可信头（`ALLOW_HEADER_AUTH`） | 替换为 JWT / OIDC，关闭可信头 |
+| 用户 → API | `AUTH_MODE=oidc_jwt` 时校验 Bearer JWT（iss/aud/exp/nbf/签名/JWKS）；`dev_header` 模式仅限 local/test | 生产固定 `oidc_jwt`，IdP 使用非对称签名与受控 JWKS |
 | API / Worker → MCP | 服务令牌 + 短时用户令牌（HMAC） | 定期轮换密钥，限制网络可达范围 |
 | MCP → 业务数据 | 服务端重新校验成员与能力 | 保持“不信任入参”的原则 |
 | 管理接口 | `X-Admin-Token`，恒定时间比较 | 独立鉴权体系与审计 |
@@ -684,7 +726,10 @@ python scripts\eval_retrieval.py    # 检索 hit@3 / MRR
 | `docker compose config` 报 `POSTGRES_PASSWORD is required` / `REDIS_PASSWORD is required` | 未设置基础设施密码 | 运行生成脚本或设置强密码；不再提供弱默认值 |
 | `docker compose up` 后宿主机访问不到端口 | 默认 Compose 不发布端口（设计如此） | 本地开发改用 `-f docker-compose.yml -f docker-compose.dev.yml` |
 | Redis / PostgreSQL 认证失败 | 密码变更但服务端未同步（尤其已有 `pgdata` 卷） | 按“从旧环境迁移”处理；不要通过恢复弱密码或空密码绕过校验 |
-| 业务接口返回 `401` “未启用可信头身份” | `ALLOW_HEADER_AUTH=false` | 演示环境设为 `true`；生产接入真实鉴权 |
+| 业务接口返回 `401` “缺少 Bearer 令牌” | `AUTH_MODE=oidc_jwt`，但请求没带 `Authorization` | 携带 IdP 签发的 access token；不要把 `X-User-Id` 当成生产身份 |
+| 业务接口返回 `503 AUTH_UNAVAILABLE` | JWKS 不可达且本地无缓存 key | 检查 `OIDC_JWKS_URL`/网络；恢复后自动重新拉取，不会回退 Header |
+| 启动报 `AUTH_MODE 必须显式设置` | 未配置认证模式 | 本地/测试设为 `dev_header`，docker/生产设为 `oidc_jwt` |
+| 启动报 `docker 环境禁止 AUTH_MODE=dev_header` | 容器里使用了可信头模式 | 改用 `oidc_jwt` 并配置 `OIDC_ISSUER/OIDC_AUDIENCE/OIDC_JWKS_URL` |
 | `docker compose up` 后 API 反复重启 | 缺少必填密钥或数据库未就绪 | `docker compose logs api`，确认 `migrate` 已成功 |
 | Windows 下 Celery 启动即崩 | Prefork 与 Windows 不兼容 | 使用 `--pool=solo` |
 | 部署任务提示 `OUT_OF_CHANGE_WINDOW` | 当前不在变更窗口（工作日 10:00–18:00） | 演示可加 `-SkipDeploy`，或以冻结时钟的集成测试验证成功路径 |
