@@ -64,9 +64,9 @@ OpsPilot 面向企业研发运维场景，支持三类可演示的业务：
 | 工作流编排 | LangGraph `StateGraph` + 条件边 + Postgres Checkpointer + interrupt/resume | `app/agent/graph.py`、`app/agent/runner.py` |
 | 知识检索 | BM25（jieba 分词）+ Milvus 向量 + RRF 融合 + 规则加权 | `app/rag/` |
 | 工具取证与执行 | 独立 MCP Server，10 个工具，双层身份校验 | `app/mcp/` |
-| 确定性策略引擎 | 配额 / 权限 / 项目归属 / 风险 / 审批 / 窗口 / 重复申请 六条规则 | `app/services/policy_engine.py` |
-| 审批与幂等 | 审批 CAS、执行台账、任务级分布式锁、提交幂等键 | `app/services/workflow_service.py` |
-| 异步与缓存 | Celery worker/beat，Redis 锁 / 幂等 / 只读缓存 | `app/worker/`、`app/services/` |
+| 确定性策略引擎 | zone/env、项目归属、配额、权限、部署可行性、变更窗口与重复申请七条规则 | `app/services/policy_engine.py` |
+| 审批与幂等 | 审批 CAS、执行台账、PostgreSQL advisory lock + lease fencing、提交幂等键 | `app/services/workflow_service.py`、`app/services/lease_service.py` |
+| 异步与缓存 | Celery worker/beat，Redis 幂等快路径、只读缓存与 broker/backend | `app/worker/`、`app/services/` |
 | 观测 | Langfuse Trace（无 key 自动降级为 Noop） | `app/observability/tracing.py` |
 
 ## 3. 系统架构
@@ -111,7 +111,7 @@ flowchart LR
 | 编排 | LangChain、LangGraph | 模型接入、结构化输出、状态机、中断恢复 |
 | 工具协议 | MCP（FastMCP，streamable-http） | 工具服务端与客户端会话 |
 | 数据 | PostgreSQL 16、SQLAlchemy 2.0 async、asyncpg、Alembic | 业务数据、审计、迁移 |
-| 缓存与任务 | Redis 7、Celery 5 | 分布式锁、幂等键、只读缓存、异步执行与定时扫描 |
+| 缓存与任务 | Redis 7、Celery 5 | 提交幂等快路径、只读缓存、broker/backend、异步执行与定时扫描 |
 | 检索 | BM25（rank-bm25 + jieba）、Milvus（Lite / standalone） | 关键词与向量混合检索 |
 | 观测 | Langfuse | LLM / Agent Trace（可选） |
 | 工具链 | pytest、pytest-asyncio、pytest-cov、ruff、mypy | 测试与静态检查 |
@@ -273,7 +273,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | `DB_CONNECT_TIMEOUT` | `5` | 连接超时（秒） |
 | `REDIS_HOST` / `REDIS_PORT` / `REDIS_DB` | `127.0.0.1` / `6379` / `0` | Redis 组件配置 |
 | `REDIS_USERNAME` | 空 | 可选 ACL 用户名；使用默认用户时留空 |
-| `REDIS_PASSWORD` | **必填（强）** | 原始密码；应用自动 percent-encode。缓存、锁、幂等键与 Celery broker/backend 共用同一个密码 |
+| `REDIS_PASSWORD` | **必填（强）** | 原始密码；应用自动 percent-encode。只读缓存、提交幂等快路径与 Celery broker/backend 共用同一个密码 |
 | `REDIS_URL` | 空 | 仅作兼容覆盖入口；同样是“显式优先 + 必须自行编码 + 强校验” |
 | `REDIS_KEY_PREFIX` | `opspilot` | 键前缀，避免与其他项目共用实例时冲突 |
 | `CACHE_TTL_SECONDS` | `60` | 只读缓存 TTL；`0` 表示停用缓存（不写永久键） |
@@ -364,7 +364,7 @@ JWT 校验要求：非对称算法白名单、`kid` 必须存在、签名有效�
 | `TASK_TRIGGER` | `inline` | `inline` 用 FastAPI BackgroundTasks；`celery` 投递到 worker |
 | `CELERY_QUEUE` | `opspilot` | Celery 队列名 |
 | `APPROVAL_SCAN_SECONDS` | `300` | beat 扫描审批超时的间隔（30–3600 秒） |
-| `TASK_LOCK_TTL_SECONDS` | `300` | 任务级分布式锁 TTL |
+| `TASK_LOCK_TTL_SECONDS` | `300` | 兼容保留的旧 Redis 锁配置；当前任务互斥由 PostgreSQL advisory lock 与执行租约决定，不依赖该值 |
 | `IDEMPOTENCY_TTL_SECONDS` | `86400` | 提交幂等键 TTL |
 | `MEMBER_CACHE_TTL_SECONDS` | `30` | 项目成员缓存 TTL；`0` 表示停用 |
 | `PROJECT_CACHE_TTL_SECONDS` | `60` | 项目详情缓存 TTL；`0` 表示停用 |
@@ -564,7 +564,7 @@ python scripts\eval_retrieval.py         # hit@3 / MRR，低于阈值退出码�
 | 结果不确定 | MCP 传输中断/超时写入 `executions.status=unknown`，任务失败码 `EXECUTION_UNKNOWN`；`GET /tasks/{id}/executions?status=unknown` 可查询 |
 | 终态收尾 | 只有成功 Execution 对应的 Request 可 succeeded；未尝试 Request 为 cancelled；策略阻断为 failed；任务终结时 pending 审批由系统置 cancelled |
 
-历史数据升级时，`running` 会回退为 `queued`（action=run、version=1、清租约），
+历史数据升级时，缺少有效动作的 `running` 会回退为 `queued`（action=run、version=1、清租约；已有非 idle 动作与版本保持不变），
 `waiting_input` 会补齐一次性 `clarify_token` 与 `pending.resume_token`，保证升级后可直接
 被认领/补充参数；终态任务只清理残留租约，不改变状态。
 
@@ -704,7 +704,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml exec api python s
 
 验收与运维建议：
 
-- `docker compose ps` 确认 `migrate` 为 `exited (0)`，其余服务为 `healthy`。
+- `docker compose ps` 确认 `migrate` 为 `exited (0)`，PostgreSQL、Redis、MCP、API 为 `healthy`，Worker/Beat 为运行中（不配置容易误报的 HTTP 探针）。
 - API 与 MCP 均暴露健康检查；`beat` 依赖 Redis，worker 依赖 PostgreSQL / Redis / MCP。
 - 数据卷：`pgdata`、`redisdata`、`appdata`（BM25 与 Milvus Lite，api/worker 共享）。
 - 生产环境还应：设置 `AUTH_MODE=oidc_jwt` 并配置完整 OIDC 参数、在网关层补限流与 TLS、为 Milvus 使用 standalone 或托管实例；`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` 使用强随机值。
@@ -735,9 +735,9 @@ python scripts\eval_retrieval.py    # 检索 hit@3 / MRR
 
 - 策略引擎 fail-closed：证据缺失、规则异常、未知决策一律拒绝建单。
 - 审批必达：未审批不得执行；自审批被拒绝；重复审批返回 `409`。
-- 幂等：写工具幂等键 + 执行台账 + 任务级锁，重试不产生双份副作用。
+- 幂等：写工具幂等键 + 执行台账 + PostgreSQL advisory lock/租约 fencing，重试不产生双份副作用。
 - 越权防护：MCP 侧不信任 `project_id`/`actor`，按库内成员关系与能力校验。
-- 一致性防护：`trigger_deploy` 校验审批 payload 与执行入参一致并加行锁。
+- 一致性防护：资源、权限和部署写工具均完整校验已审批 payload；`zone`、`rollback_version` 等可选业务字段也不能被遗漏或替换，部署与资源分配同时使用数据库行锁串行化。
 - 审计：申请、审批、执行、工具调用与失败收尾均留痕。
 - 基础设施安全（OPS-002）：五类凭证统一强校验、无弱默认值、`SecretStr` 脱敏；PostgreSQL/Redis 密码由组件变量拼装 URL；默认 Compose 不发布端口，dev overlay 只绑定 `127.0.0.1`；Redis 强制认证并覆盖健康检查、应用与 Celery；PostgreSQL 健康检查执行真实认证查询。
 
@@ -772,12 +772,13 @@ CI 仅使用 `actions/checkout` 与 `actions/setup-python`，并固定到 40 位
 
 ## 18. 已知限制
 
-- 身份仍为开发态方案（可信头 + 共享服务令牌），生产需接入 JWT/OIDC。
+- REST API 已支持 OIDC JWT，但仓库不内置身份提供商或用户开通流程；生产需配置 IdP，并先维护 `users.external_subject` 映射。MCP 用户令牌仍为对称 HMAC，短时有效但没有 `jti` 一次性拒绝名单。
 - 模拟业务系统：不连接真实云厂商 / K8s，`trigger_deploy` 为同步模拟执行。
 - `EMBEDDING_MODE=hash` 不是语义向量；语义检索效果需切换 `openai` 并重新 ingest。
 - Milvus Lite 为单进程文件库：API 与 worker 同时写入会互相干扰，生产建议 standalone。
 - 审批粒度为整单：不支持部分通过、转交、加签与双人复核。
 - 评测数字来自规则实现与冻结场景，不能等同于线上模型指标。
+- 尚未提供 PostgreSQL 自动备份与恢复脚本；生产升级前必须自行验证数据库备份和独立恢复流程。
 
 ## 19. 故障排查
 
