@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import uuid
 from pathlib import Path
@@ -11,13 +12,8 @@ import asyncpg
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import select
 
-from app.core.config import AppEnv, Settings
 from app.core.ids import payload_hash
-from app.db.models.enums import RequestStatus, RequestType, TaskStatus
-from app.db.models.workflow import OpRequest, Task
-from app.db.session import Database
 
 pytestmark = pytest.mark.integration
 
@@ -69,113 +65,114 @@ def _alembic_config(url: str) -> Config:
     return config
 
 
-def _settings(url: str) -> Settings:
-    return Settings(
-        _env_file=None,
-        app_env=AppEnv.TEST,
-        auth_mode="dev_header",
-        database_url=url,
-        redis_url="redis://:Vq3Zp8Km2Xr7Nc4Wb9Lt1Hs5Jd6Gf0Ya@127.0.0.1:16379/0",
-        redis_key_prefix="opspilot-migration-test",
-        db_pool_size=2,
-        db_max_overflow=0,
+def _dsn(url: str) -> str:
+    return url.replace("postgresql+asyncpg://", "postgresql://")
+
+
+async def _insert_historical_context(
+    conn: asyncpg.Connection, *, input_text: str
+) -> tuple[int, int, uuid.UUID]:
+    """仅使用历史 revision 已存在的列创建测试依赖，不加载当前版本 ORM。"""
+    suffix = uuid.uuid4().hex[:10]
+    user_id = int(
+        await conn.fetchval(
+            "INSERT INTO users "
+            "(username, display_name, email, department, is_active) "
+            "VALUES ($1, $2, $3, NULL, true) RETURNING id",
+            f"hist-user-{suffix}",
+            "历史测试用户",
+            f"hist-{suffix}@example.com",
+        )
     )
+    project_id = int(
+        await conn.fetchval(
+            "INSERT INTO projects (code, name, env, owner_id) "
+            "VALUES ($1, $2, 'staging', $3) RETURNING id",
+            f"hist-{suffix}",
+            "历史迁移测试项目",
+            user_id,
+        )
+    )
+    task_id = uuid.uuid4()
+    await conn.execute(
+        "INSERT INTO tasks (id, user_id, project_id, input_text, status) "
+        "VALUES ($1, $2, $3, $4, 'waiting_approval')",
+        task_id,
+        user_id,
+        project_id,
+        input_text,
+    )
+    return user_id, project_id, task_id
 
 
 def _insert_duplicates(url: str) -> tuple[uuid.UUID, int, int]:
     async def _run() -> tuple[uuid.UUID, int, int]:
-        database = Database(_settings(url))
+        conn = await asyncpg.connect(_dsn(url))
         try:
-            async with database.session() as session:
-                from app.services.seed_service import seed_all
-
-                await seed_all(session)
-                task_id = uuid.uuid4()
-                session.add(
-                    Task(
-                        id=task_id,
-                        user_id=2,
-                        project_id=2,
-                        input_text="迁移重复数据测试",
-                        status=TaskStatus.WAITING_APPROVAL,
+            user_id, project_id, task_id = await _insert_historical_context(
+                conn, input_text="迁移重复数据测试"
+            )
+            payload = {
+                "service_name": "order-service",
+                "env": "staging",
+                "version": "v1.4.2",
+                "rollback_version": None,
+            }
+            fingerprint = payload_hash(payload)
+            ids: list[int] = []
+            for status in ("pending_approval", "approved"):
+                ids.append(
+                    int(
+                        await conn.fetchval(
+                            "INSERT INTO op_requests "
+                            "(request_no, task_id, type, project_id, applicant_id, payload, "
+                            " payload_hash, status, risk_level, approval_required, "
+                            " policy_report, version) "
+                            "VALUES ($1, $2, 'deploy', $3, $4, $5::jsonb, $6, $7, "
+                            "        2, true, '{}'::jsonb, 0) RETURNING id",
+                            f"CHG-DUP-{uuid.uuid4().hex[:8]}",
+                            task_id,
+                            project_id,
+                            user_id,
+                            json.dumps(payload, ensure_ascii=False),
+                            fingerprint,
+                            status,
+                        )
                     )
                 )
-                await session.flush()
-                payload = {
-                    "service_name": "order-service",
-                    "env": "staging",
-                    "version": "v1.4.2",
-                    "rollback_version": None,
-                }
-                first = OpRequest(
-                    request_no=f"CHG-DUP-{uuid.uuid4().hex[:8]}",
-                    task_id=task_id,
-                    type=RequestType.DEPLOY,
-                    project_id=2,
-                    applicant_id=2,
-                    payload=payload,
-                    payload_hash=payload_hash(payload),
-                    status=RequestStatus.PENDING_APPROVAL,
-                    risk_level=2,
-                    approval_required=True,
-                    policy_report={},
-                )
-                second = OpRequest(
-                    request_no=f"CHG-DUP-{uuid.uuid4().hex[:8]}",
-                    task_id=task_id,
-                    type=RequestType.DEPLOY,
-                    project_id=2,
-                    applicant_id=2,
-                    payload=dict(payload),
-                    payload_hash=payload_hash(payload),
-                    status=RequestStatus.APPROVED,
-                    risk_level=2,
-                    approval_required=True,
-                    policy_report={},
-                )
-                session.add_all([first, second])
-                await session.flush()
-                return task_id, int(first.id), int(second.id)
+            return task_id, ids[0], ids[1]
         finally:
-            await database.dispose()
+            await conn.close()
 
     return asyncio.run(_run())
 
 
 def _row_snapshot(url: str, ids: list[int]) -> list[tuple[int, str, str]]:
     async def _run() -> list[tuple[int, str, str]]:
-        database = Database(_settings(url))
+        conn = await asyncpg.connect(_dsn(url))
         try:
-            async with database.session() as session:
-                rows = list(
-                    (
-                        await session.scalars(
-                            select(OpRequest)
-                            .where(OpRequest.id.in_(ids))
-                            .order_by(OpRequest.id)
-                        )
-                    ).all()
-                )
-                return [
-                    (int(row.id), row.status.value, str(row.payload_hash))
-                    for row in rows
-                ]
+            rows = await conn.fetch(
+                "SELECT id, status, payload_hash FROM op_requests "
+                "WHERE id = ANY($1::bigint[]) ORDER BY id",
+                ids,
+            )
+            return [(int(row["id"]), str(row["status"]), str(row["payload_hash"])) for row in rows]
         finally:
-            await database.dispose()
+            await conn.close()
 
     return asyncio.run(_run())
 
 
 def _delete_one(url: str, request_id: int) -> None:
     async def _run() -> None:
-        database = Database(_settings(url))
+        conn = await asyncpg.connect(_dsn(url))
         try:
-            async with database.session() as session:
-                row = await session.get(OpRequest, request_id)
-                assert row is not None
-                await session.delete(row)
+            deleted = await conn.fetchval(
+                "DELETE FROM op_requests WHERE id = $1 RETURNING id", request_id
+            )
+            assert deleted is not None
         finally:
-            await database.dispose()
+            await conn.close()
 
     asyncio.run(_run())
 
@@ -203,44 +200,35 @@ def _insert_permission_requests(
     url: str, payloads: list[dict[str, object]]
 ) -> tuple[uuid.UUID, list[int]]:
     async def _run() -> tuple[uuid.UUID, list[int]]:
-        database = Database(_settings(url))
+        conn = await asyncpg.connect(_dsn(url))
         try:
-            async with database.session() as session:
-                from app.services.seed_service import seed_all
-
-                await seed_all(session)
-                task_id = uuid.uuid4()
-                session.add(
-                    Task(
-                        id=task_id,
-                        user_id=1,
-                        project_id=2,
-                        input_text="权限 payload 迁移测试",
-                        status=TaskStatus.WAITING_APPROVAL,
+            user_id, project_id, task_id = await _insert_historical_context(
+                conn, input_text="权限 payload 迁移测试"
+            )
+            ids: list[int] = []
+            for payload in payloads:
+                ids.append(
+                    int(
+                        await conn.fetchval(
+                            "INSERT INTO op_requests "
+                            "(request_no, task_id, type, project_id, applicant_id, payload, "
+                            " payload_hash, status, risk_level, approval_required, "
+                            " policy_report, version) "
+                            "VALUES ($1, $2, 'permission', $3, $4, $5::jsonb, $6, "
+                            "        'pending_approval', 2, true, '{}'::jsonb, 0) "
+                            "RETURNING id",
+                            f"REQ-PERM-{uuid.uuid4().hex[:8]}",
+                            task_id,
+                            project_id,
+                            user_id,
+                            json.dumps(payload, ensure_ascii=False),
+                            payload_hash(payload),
+                        )
                     )
                 )
-                await session.flush()
-                ids: list[int] = []
-                for payload in payloads:
-                    row = OpRequest(
-                        request_no=f"REQ-PERM-{uuid.uuid4().hex[:8]}",
-                        task_id=task_id,
-                        type=RequestType.PERMISSION,
-                        project_id=2,
-                        applicant_id=1,
-                        payload=payload,
-                        payload_hash=payload_hash(payload),
-                        status=RequestStatus.PENDING_APPROVAL,
-                        risk_level=2,
-                        approval_required=True,
-                        policy_report={},
-                    )
-                    session.add(row)
-                    await session.flush()
-                    ids.append(int(row.id))
-                return task_id, ids
+            return task_id, ids
         finally:
-            await database.dispose()
+            await conn.close()
 
     return asyncio.run(_run())
 
@@ -249,24 +237,28 @@ def _permission_snapshot(
     url: str, ids: list[int]
 ) -> list[tuple[int, list[str], str]]:
     async def _run() -> list[tuple[int, list[str], str]]:
-        database = Database(_settings(url))
+        conn = await asyncpg.connect(_dsn(url))
         try:
-            async with database.session() as session:
-                rows = list(
+            rows = await conn.fetch(
+                "SELECT id, payload, payload_hash FROM op_requests "
+                "WHERE id = ANY($1::bigint[]) ORDER BY id",
+                ids,
+            )
+            result: list[tuple[int, list[str], str]] = []
+            for row in rows:
+                payload = row["payload"]
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                result.append(
                     (
-                        await session.scalars(
-                            select(OpRequest)
-                            .where(OpRequest.id.in_(ids))
-                            .order_by(OpRequest.id)
-                        )
-                    ).all()
+                        int(row["id"]),
+                        list(payload["codes"]),
+                        str(row["payload_hash"]),
+                    )
                 )
-                return [
-                    (int(row.id), list(row.payload["codes"]), str(row.payload_hash))
-                    for row in rows
-                ]
+            return result
         finally:
-            await database.dispose()
+            await conn.close()
 
     return asyncio.run(_run())
 
