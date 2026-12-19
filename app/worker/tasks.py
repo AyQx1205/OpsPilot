@@ -188,8 +188,10 @@ async def _stale_tasks(settings: Settings) -> list[tuple[str, str, int]]:
                             (Task.status == TaskStatus.QUEUED)
                             & (Task.updated_at < dispatch_cutoff),
                             (Task.status == TaskStatus.RUNNING)
-                            & (Task.lease_expires_at.is_not(None))
-                            & (Task.lease_expires_at < now),
+                            & (
+                                Task.lease_expires_at.is_(None)
+                                | (Task.lease_expires_at < now)
+                            ),
                         )
                     )
                     .order_by(Task.updated_at)

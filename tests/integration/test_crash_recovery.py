@@ -573,3 +573,165 @@ async def test_policy_block_marks_open_request_failed(
         request = await session.get(OpRequest, request_id)
         assert request is not None
         assert request.status is RequestStatus.FAILED
+
+
+async def test_snapshot_read_error_requeues_without_execution_or_failure(
+    env: Database, settings: Any, mcp_caller: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """checkpoint 读取异常：不执行图、不判失败、租约回 queued，可重试恢复。"""
+    async with mcp_caller() as caller:
+        task_id, version = await approval_queued(env, settings, caller)
+
+        async def broken(*_: Any, **__: Any) -> Any:
+            raise RuntimeError("checkpoint database unavailable")
+
+        monkeypatch.setattr(runner, "_snapshot", broken)
+        with pytest.raises(runner.SnapshotUnavailable):
+            await run_task(
+                str(task_id), action_version=version, settings=settings, tool_client=caller
+            )
+        monkeypatch.undo()
+
+        async with env.session() as session:
+            task = await session.get(Task, task_id)
+            assert task is not None
+            assert task.status is TaskStatus.QUEUED
+            assert task.action == "approval_resume"
+            assert task.action_version == version
+            assert task.lease_token is None
+            count = await session.execute(
+                text("select count(*) from executions where task_id = :t"),
+                {"t": task_id},
+            )
+            assert count.scalar_one() == 0
+
+        # 同一 thread 恢复读取后继续，不重置/重放已完成的节点
+        result = await run_task(
+            str(task_id), action_version=version, settings=settings, tool_client=caller
+        )
+
+    assert result["status"] == "succeeded"
+    async with env.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None and task.status is TaskStatus.SUCCEEDED
+        count = await session.execute(
+            text("select count(*) from executions where task_id = :t"),
+            {"t": task_id},
+        )
+        assert count.scalar_one() == 1
+
+
+async def test_terminal_task_rejects_approval_command(
+    env: Database, settings: Any
+) -> None:
+    """已终结任务 + 残留 pending 审批：审批命令必须 409，不能把任务重新打开。"""
+    from app.core.errors import ConflictError
+
+    task_id = await create_task(settings, status=TaskStatus.FAILED)
+    async with env.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        task.pending = {"type": "approval"}
+        request = OpRequest(
+            request_no=f"REQ-TERM-{uuid.uuid4().hex[:6]}",
+            task_id=task_id,
+            type=RequestType.RESOURCE,
+            project_id=PROJ_A,
+            applicant_id=BOB,
+            payload={"resource_type": "vm"},
+            payload_hash=uuid.uuid4().hex,
+            status=RequestStatus.PENDING_APPROVAL,
+            risk_level=2,
+            approval_required=True,
+            policy_report={},
+        )
+        session.add(request)
+        await session.flush()
+        approval = Approval(
+            request_id=request.id,
+            task_id=task_id,
+            status=ApprovalStatus.PENDING,
+            required_role=UserRole.MAINTAINER,
+            expires_at=clock.now() + timedelta(hours=1),
+        )
+        session.add(approval)
+        await session.flush()
+        approval_id = approval.id
+
+    async with env.session() as session:
+        with pytest.raises(ConflictError) as excinfo:
+            await wf.record_approval_decision(
+                session,
+                approval_id=approval_id,
+                approver_id=ALICE,
+                decision="approved",
+                comment="不应生效",
+                now=wf.business_now(settings),
+            )
+    assert excinfo.value.code == "TASK_NOT_WAITING_APPROVAL"
+
+    async with env.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        assert task.status is TaskStatus.FAILED
+        assert task.action != "approval_resume"
+        approval = await session.get(Approval, approval_id)
+        assert approval is not None and approval.status is ApprovalStatus.PENDING
+
+
+async def test_partial_success_cancels_unattempted_requests(
+    env: Database, settings: Any
+) -> None:
+    """多步骤部分成功后：已执行申请 succeeded，未尝试的后续申请 cancelled。"""
+    from app.services.task_service import apply_graph_result
+
+    task_id = await create_task(settings, status=TaskStatus.WAITING_APPROVAL)
+    async with env.session() as session:
+        requests = []
+        for index in range(3):
+            request = OpRequest(
+                request_no=f"REQ-PART-{index}-{uuid.uuid4().hex[:6]}",
+                task_id=task_id,
+                type=RequestType.RESOURCE,
+                project_id=PROJ_A,
+                applicant_id=BOB,
+                payload={"resource_type": "vm"},
+                payload_hash=uuid.uuid4().hex,
+                status=RequestStatus.APPROVED,
+                risk_level=2,
+                approval_required=True,
+                policy_report={},
+            )
+            session.add(request)
+            requests.append(request)
+        await session.flush()
+        session.add(
+            Execution(
+                task_id=task_id,
+                request_id=requests[0].id,
+                step_no=1,
+                tool_name="create_resource_request",
+                idempotency_key=f"partial-{uuid.uuid4().hex}",
+                status=ExecutionStatus.SUCCEEDED,
+            )
+        )
+
+    async with env.session() as session:
+        await apply_graph_result(
+            session,
+            task_id=task_id,
+            result={
+                "status": "failed",
+                "errors": [{"code": "VERIFY_FAILED", "message": "回读失败"}],
+            },
+        )
+
+    async with env.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None and task.status is TaskStatus.FAILED
+        statuses = [
+            (await session.get(OpRequest, request.id)).status for request in requests
+        ]
+        assert statuses[0] is RequestStatus.SUCCEEDED
+        assert statuses[1] is RequestStatus.CANCELLED
+        assert statuses[2] is RequestStatus.CANCELLED

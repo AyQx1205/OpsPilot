@@ -79,7 +79,9 @@ async def _create_task(database: Database, project_id: int = PROJ_A) -> uuid.UUI
                 user_id=BOB,
                 project_id=project_id,
                 input_text="审计回归",
-                status=TaskStatus.QUEUED,
+                status=TaskStatus.WAITING_APPROVAL,
+                pending={"type": "approval"},
+                action="idle",
             )
         )
     return task_id

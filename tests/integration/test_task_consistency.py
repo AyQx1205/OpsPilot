@@ -243,7 +243,12 @@ async def test_two_workers_cannot_run_same_task_concurrently(
     blocked = [item for item in results if isinstance(item, ConflictError)]
     assert len(successes) == 1, results
     assert len(blocked) == 1, results
-    assert blocked[0].code in {"TASK_LOCKED", "TASK_LEASE_HELD"}
+    # 第二个 Worker 可能看到 running（TASK_ALREADY_STARTED）、锁冲突或租约占用
+    assert blocked[0].code in {
+        "TASK_LOCKED",
+        "TASK_LEASE_HELD",
+        "TASK_ALREADY_STARTED",
+    }
 
     async with env.session() as session:
         task = await session.get(Task, task_id)
@@ -317,6 +322,7 @@ async def test_recover_scan_finds_undispatched_and_expired_lease(
     queued_id = await create_task(settings)
     running_id = await create_task(settings, status=TaskStatus.RUNNING)
     live_id = await create_task(settings, status=TaskStatus.RUNNING)
+    null_lease_id = await create_task(settings, status=TaskStatus.RUNNING)
     now = clock.now()
 
     async with env.session() as session:
@@ -343,11 +349,17 @@ async def test_recover_scan_finds_undispatched_and_expired_lease(
                 lease_expires_at=now + timedelta(minutes=5),
             )
         )
+        await session.execute(
+            update(Task)
+            .where(Task.id == null_lease_id)
+            .values(lease_owner=None, lease_token=None, lease_expires_at=None)
+        )
 
     stale = await worker_tasks._stale_tasks(settings)
     stale_ids = {item[0] for item in stale}
     assert str(queued_id) in stale_ids
     assert str(running_id) in stale_ids
+    assert str(null_lease_id) in stale_ids
     assert str(live_id) not in stale_ids
 
     async with env.session() as session:
@@ -732,3 +744,112 @@ async def test_multi_project_quota_race_has_no_partial_allocation(
         ).scalar_one()
         # 原各有 2/1 台已分配，本次只增加 1 台
         assert int(total) in (4, 5)
+
+
+async def test_abandon_lease_requeues_and_allows_reclaim(
+    env: Database, settings: Any
+) -> None:
+    """主动放弃租约后任务回到 queued，可被重新认领；不会留下 running+无租约。"""
+    task_id = await create_task(settings)
+    async with env.session() as session:
+        first = await lease.claim_task_lease(
+            session, task_id=task_id, owner="worker-a", ttl_seconds=30,
+            expected_action="run", expected_version=1,
+        )
+        assert first is not None
+    async with env.session() as session:
+        assert (
+            await lease.abandon_task_lease(
+                session, task_id=task_id, token=first.token
+            )
+            is True
+        )
+    async with env.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        assert task.status is TaskStatus.QUEUED
+        assert task.lease_token is None
+        assert task.action == "run"
+        assert task.action_version == 1
+    async with env.session() as session:
+        second = await lease.claim_task_lease(
+            session, task_id=task_id, owner="worker-b", ttl_seconds=30,
+            expected_action="run", expected_version=1,
+        )
+        assert second is not None
+        task = await session.get(Task, task_id)
+        assert task is not None and task.status is TaskStatus.RUNNING
+        assert task.lease_token == second.token
+
+
+async def test_quota_transaction_failure_rolls_back_allocation(
+    env: Database, settings: Any, mcp_caller: Any, approved_request_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """配额/资源分配事务中途失败：申请保持 approved，资源不产生部分分配。"""
+    from app.mcp.server.tools import resource as resource_tool
+
+    request_id = await approved_request_factory(
+        env,
+        actor_id=BOB,
+        project_id=PROJ_A,
+        request_type="resource",
+        payload={
+            "resource_type": "vm",
+            "cpu": 1,
+            "memory_gb": 1,
+            "disk_gb": 10,
+            "count": 1,
+            "env": "staging",
+        },
+    )
+    async with env.session() as session:
+        before = (
+            await session.execute(
+                text(
+                    "select count(*) from resources where project_id is null "
+                    "and type = 'vm' and status = 'available'"
+                )
+            )
+        ).scalar_one()
+
+    def boom(*_: Any, **__: Any) -> None:
+        raise RuntimeError("after allocation, before commit")
+
+    monkeypatch.setattr(resource_tool, "mark_request_executed", boom)
+    async with mcp_caller() as caller:
+        with pytest.raises(MCPError) as excinfo:
+            await caller.call_tool(
+                "create_resource_request",
+                {
+                    "actor": BOB,
+                    "request_id": request_id,
+                    "project_id": PROJ_A,
+                    "resource_type": "vm",
+                    "cpu": 1,
+                    "memory_gb": 1,
+                    "disk_gb": 10,
+                    "count": 1,
+                    "env": "staging",
+                    "idempotency_key": "quota-rollback-key",
+                },
+            )
+        assert excinfo.value.code == "INTERNAL_ERROR"
+
+    async with env.session() as session:
+        after = (
+            await session.execute(
+                text(
+                    "select count(*) from resources where project_id is null "
+                    "and type = 'vm' and status = 'available'"
+                )
+            )
+        ).scalar_one()
+        assert after == before
+        request_status = (
+            await session.execute(
+                text("select status from op_requests where id = :i"),
+                {"i": request_id},
+            )
+        ).scalar_one()
+        assert request_status == "approved"

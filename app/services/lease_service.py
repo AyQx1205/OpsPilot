@@ -175,15 +175,37 @@ async def renew_task_lease(
 
 
 async def requeue_expired_lease(session: AsyncSession, task_id: uuid.UUID) -> bool:
-    """恢复扫描用：running 且租约已过期的任务重新入队（保留 action/version）。"""
+    """恢复扫描用：running 且租约已过期/缺失的任务重新入队（保留 action/version）。"""
     now = clock.now()
     result = await session.execute(
         update(Task)
         .where(
             Task.id == task_id,
             Task.status == TaskStatus.RUNNING,
-            Task.lease_expires_at.is_not(None),
-            Task.lease_expires_at < now,
+            (Task.lease_expires_at.is_(None)) | (Task.lease_expires_at < now),
+        )
+        .values(
+            status=TaskStatus.QUEUED,
+            lease_owner=None,
+            lease_token=None,
+            lease_expires_at=None,
+        )
+    )
+    await session.flush()
+    return bool(getattr(result, "rowcount", 0))
+
+
+async def abandon_task_lease(
+    session: AsyncSession, *, task_id: uuid.UUID, token: str
+) -> bool:
+    """主动放弃租约：任务仍是 running 且 token 匹配时回退 queued，避免
+    “非终态 running + lease=NULL” 永久卡死。已投影/已终结的任务不受影响。"""
+    result = await session.execute(
+        update(Task)
+        .where(
+            Task.id == task_id,
+            Task.status == TaskStatus.RUNNING,
+            Task.lease_token == token,
         )
         .values(
             status=TaskStatus.QUEUED,

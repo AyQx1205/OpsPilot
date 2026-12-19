@@ -181,15 +181,18 @@ async def _renew_loop(
 
 
 async def _snapshot(graph: Any, config: RunnableConfig) -> Any:
-    try:
-        return await graph.aget_state(config)
-    except Exception:
-        logger.warning("agent.checkpoint_snapshot_failed", extra={"event": "task"})
-        return None
+    """读取 checkpoint 快照；读取异常必须向上抛出，由调用方 fail-closed 处理。"""
+    return await graph.aget_state(config)
 
 
 class CheckpointMissing(SkippableDelivery, ConflictError):
     """恢复动作找不到可用 checkpoint：任务无法自动恢复。"""
+
+
+class SnapshotUnavailable(SkippableDelivery):
+    """暂时无法读取 checkpoint：不执行图、不判失败，租约回 queued 等待重试。"""
+
+    code = "SNAPSHOT_UNAVAILABLE"
 
 
 def _snapshot_values(snapshot: Any) -> dict[str, Any]:
@@ -461,9 +464,17 @@ async def run_task(
                     session_factory=graph_database.session_factory,
                     settings=resolved,
                 )
-                lease_token_handle = lease.CURRENT_LEASE_TOKEN.set(claimed.token)
-
-                snapshot = await _snapshot(graph, config)
+                try:
+                    snapshot = await _snapshot(graph, config)
+                except Exception as exc:
+                    # 读取失败不能当成"无 checkpoint"，更不能执行图/判失败
+                    logger.warning(
+                        "agent.checkpoint_read_failed",
+                        extra={"event": "task", "task_id": task_id},
+                    )
+                    raise SnapshotUnavailable(
+                        "checkpoint 读取失败，任务已放回队列等待重试"
+                    ) from exc
                 try:
                     mode, decision = decide_recovery(
                         action=action,
@@ -496,14 +507,15 @@ async def run_task(
                 else:
                     payload = decision
 
-                try:
-                    if result is None:
+                if result is None:
+                    lease_token_handle = lease.CURRENT_LEASE_TOKEN.set(claimed.token)
+                    try:
                         try:
                             result = dict(await graph.ainvoke(payload, config))
                         except wf.ApprovalResolutionUnavailable as exc:
                             raise ApprovalNotResolved(exc.message, code=exc.code) from exc
-                finally:
-                    lease.CURRENT_LEASE_TOKEN.reset(lease_token_handle)
+                    finally:
+                        lease.CURRENT_LEASE_TOKEN.reset(lease_token_handle)
 
             async with graph_database.session() as session:
                 await apply_graph_result(
@@ -514,6 +526,8 @@ async def run_task(
                 )
             return result
     except lease.LeaseLost:
+        raise
+    except SnapshotUnavailable:
         raise
     except SkippableDelivery:
         raise
@@ -549,12 +563,13 @@ async def run_task(
         if claimed is not None:
             try:
                 async with graph_database.session() as session:
-                    await lease.release_task_lease(
+                    # 未正常投影的 running 任务回退 queued；已投影/已终结则 no-op
+                    await lease.abandon_task_lease(
                         session, task_id=task_uuid, token=claimed.token
                     )
             except Exception:
                 logger.warning(
-                    "lease.release_failed",
+                    "lease.abandon_failed",
                     extra={"event": "lease", "task_id": task_id},
                 )
         # 共享检索栈由进程持有，不在单次任务结束时关闭

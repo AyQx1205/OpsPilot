@@ -1194,3 +1194,32 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 | `mypy app` | Success（109 source files） |
 
 未执行项：两个迁移 DDL 测试仍受沙箱 `DROP DATABASE` 卡 `ProcSignalBarrier` 限制；未启动容器；未做真实 Celery 多进程/网络分区联调。
+
+### 22.6 OPS-004-R2 返工记录（2026-12-19）
+
+审查反馈的修复：
+
+1. **历史数据迁移**：新增 `d4f7a2c9e6b1_repair_historical_tasks.py`（接在 `b3e9f1c5d7a2` 之后，不修改已发布迁移）：
+   - 历史 `running` → `queued`，清租约，历史行 action=run/version=1；已有非 idle 动作/版本保持不变；
+   - 历史 `queued` 补齐 action=run/version=1 并清残留租约；
+   - 历史 `waiting_input` 逐行生成唯一 `clarify_token`，同步到 `pending.resume_token` 与 `pending.round`；
+   - `waiting_approval` 只清租约、保持等待审批；终态只清租约并把 action 归 idle；
+   - downgrade 不改写状态（数据修复不可逆），保证链可降级。
+2. **租约释放语义**：新增 `abandon_task_lease`（running+token→queued）；runner 退出时放弃未投影租约，避免“非终态 running + lease=NULL”；恢复扫描同时兜底 running 且租约 NULL/过期（`requeue_expired_lease` 条件放宽）。
+3. **Snapshot 读取 fail-closed**：`_snapshot` 不再吞异常；读取失败抛 `SnapshotUnavailable`（Skippable），不执行图、不 mark failed，租约回 queued 等扫描重试；“确实无 checkpoint”仍抛 `CheckpointMissing` 并 fenced 失败。
+4. **审批领域终态检查**：`record_approval_decision` 先锁 Task 行，要求 `waiting_approval` 且存在 pending 审批；不符返回 `TASK_NOT_WAITING_APPROVAL`/`APPROVAL_ALREADY_DECIDED`，不会把 failed/cancelled 重新 queued。`expire_approvals` 同样先锁 Task、只处理 waiting_approval，锁顺序统一为 Task → Approval/Request。
+5. **测试**：新增 `test_migration_task_repair.py`（真实独立数据库：升级到修复前 revision→插入历史数据→升级 head→认领/clarify 消费）；新增 abandon/reclaim、snapshot 读异常可恢复、终态任务审批被拒、配额事务回滚、多步骤部分成功未尝试申请 cancelled 等回归。
+
+返工测试结果（真实执行，2026-12-19）：
+
+| 命令/范围 | 结果 |
+|---|---|
+| `pytest tests/unit -q` | **425 passed** |
+| `pytest tests/integration -q`（排除两个既有 DDL 迁移文件） | **239 passed** |
+| `pytest tests/unit tests/integration ...`（合并） | **664 passed** |
+| 新增 `tests/integration/test_migration_task_repair.py` | 1 passed（真实迁移+恢复流程） |
+| 新增崩溃/一致性用例合计 | 28 passed（crash 13 + consistency 14 + migration repair 1） |
+| `ruff check app tests scripts migrations` | All checks passed |
+| `mypy app` | Success（109 source files） |
+
+未执行项：两个既有 DDL 迁移测试仍受沙箱 `DROP DATABASE` 卡 `ProcSignalBarrier` 限制；未启动容器；未做真实 Celery 多进程/网络分区联调。迁移测试创建的临时数据库随临时 PG 数据目录一并清理，运行期不执行 DROP DATABASE。

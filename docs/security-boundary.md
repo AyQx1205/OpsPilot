@@ -141,10 +141,13 @@ Authorization: Bearer <JWT>（AUTH_MODE=oidc_jwt，验签后取 sub）
 | 持久动作 | `tasks.action` + `action_version`；队列仅传 task_id + 版本 | 重复/迟到消息按版本跳过；不依赖消息内容授权 |
 | clarify 令牌 | 中断发放一次性 `resume_token`，API 原子消费 | 重复/迟到提交 409；上一轮令牌不能恢复下一轮 |
 | checkpoint 对账 | 无 checkpoint 失败；原中断 resume；新中断/END 投影；resume 已消费用 None 继续；clarify 按轮次防止旧输入 | 不重复执行、不卡死、不复用旧澄清 |
+| snapshot 读取异常 | 不执行图、不判 failed，租约回 queued 由扫描重试 | 与“确实无 checkpoint”区分；后者 fail-closed |
+| 租约释放 | 退出时 abandon 未投影的 running → queued；扫描兜底 running 且租约 NULL/过期 | 非终态任务不会永久停在 running+无租约 |
 | 结果不确定 | 传输中断写 `executions.status=unknown` + `EXECUTION_UNKNOWN` | 不谎报失败、不伪装回滚；申请保持未终结状态待人工核对 |
 | 恢复扫描 | beat 扫描 queued 未投递与 running 过期租约 | 只是重新投递，互斥仍由 advisory lock + 租约保证 |
 | 投递失败 | broker 失败保持 queued + action/version | 不写 failed；由恢复扫描重投 |
 | 终态收尾 | 成功 Execution→succeeded；未尝试→cancelled；策略阻断→failed；pending 审批→cancelled | 不伪造成功、不留下悬空审批 |
+| 审批命令 | 锁 Task 后要求 waiting_approval + pending approval | 已终结任务不能被审批命令重新打开 |
 
 ## 9. 相关代码
 

@@ -407,11 +407,34 @@ async def record_approval_decision(
     if target is None:
         raise NotFoundError(f"审批单 {approval_id} 不存在")
 
-    # 整单审批：先按 id 顺序锁住该任务的全部审批单，避免并发决策互相覆盖
+    # 锁顺序：先锁任务行，再锁审批行/申请行。任务终结（_finalize_related）也先锁任务，
+    # 因此审批命令与任务收尾串行化，不会出现"任务已终结、审批又被批准并重新 queued"。
+    task = await session.get(Task, target.task_id, with_for_update=True)
+    if task is None:
+        raise NotFoundError(f"任务 {target.task_id} 不存在")
+    if TaskStatus(task.status) is not TaskStatus.WAITING_APPROVAL:
+        already_decided = ApprovalStatus(target.status) != ApprovalStatus.PENDING
+        raise ConflictError(
+            f"任务 {target.task_id} 当前状态为 {task.status.value}，不能审批",
+            code=(
+                "APPROVAL_ALREADY_DECIDED"
+                if already_decided
+                else "TASK_NOT_WAITING_APPROVAL"
+            ),
+            details={"task_id": str(target.task_id), "status": task.status.value},
+        )
+
+    # 整单审批：按 id 顺序锁住该任务的全部审批单，避免并发决策互相覆盖
     approvals = list(await repository.list_by_task(target.task_id, for_update=True))
     target = next((item for item in approvals if item.id == approval_id), None)
     if target is None:
         raise NotFoundError(f"审批单 {approval_id} 不存在")
+    if not any(ApprovalStatus(item.status) == ApprovalStatus.PENDING for item in approvals):
+        raise ConflictError(
+            f"审批单 {approval_id} 所在任务没有待审批记录",
+            code="APPROVAL_ALREADY_DECIDED",
+            details={"approval_id": approval_id},
+        )
 
     requests = {
         item.id: item
@@ -530,15 +553,12 @@ async def record_approval_decision(
                 detail={"comment": comment, "decision": decision},
             )
         )
-    # 与审批决定同事务登记 approval_resume 动作：消息只携带版本号，决定已落库
-    task = await session.get(Task, target.task_id, with_for_update=True)
-    action_version = None
-    if task is not None:
-        task.action = "approval_resume"
-        task.action_version = int(task.action_version) + 1
-        # 动作已接受：同一事务把任务放回 queued，等待 Worker 认领
-        task.status = TaskStatus.QUEUED
-        action_version = int(task.action_version)
+    # 与审批决定同事务登记 approval_resume 动作：消息只携带版本号，决定已落库。
+    # task 已在本事务开始处加锁，且已确认 waiting_approval。
+    task.action = "approval_resume"
+    task.action_version = int(task.action_version) + 1
+    task.status = TaskStatus.QUEUED
+    action_version = int(task.action_version)
     await session.flush()
     return {
         "task_id": target.task_id,
@@ -610,51 +630,64 @@ async def get_task_approval_resolution(
 
 
 async def expire_approvals(session: AsyncSession, *, now: datetime) -> list[dict[str, Any]]:
-    """把超过有效期仍为 pending 的审批置为 expired（幂等）。"""
-    # 行锁 + 条件更新：与人工审批竞争时只有一方能完成状态迁移
-    rows = await ApprovalRepository(session).list_pending_expired(now, for_update=True)
+    """把超过有效期仍为 pending 的审批置为 expired（幂等）。
+
+    锁顺序与人工审批/任务收尾一致：先锁任务行，再锁审批/申请行；只处理
+    `waiting_approval` 的任务，避免把已终结任务重新打开。
+    """
+    candidates = list(await ApprovalRepository(session).list_pending_expired(now))
+    by_task: dict[uuid.UUID, list[Approval]] = {}
+    for approval in candidates:
+        by_task.setdefault(approval.task_id, []).append(approval)
+
     expired: list[dict[str, Any]] = []
     versions: dict[uuid.UUID, int] = {}
-    for approval in rows:
-        approval.status = ApprovalStatus.EXPIRED
-        approval.decided_at = now
-        approval.comment = approval.comment or "审批超时未处理"
-        await mark_request_status(
-            session,
-            [approval.request_id],
-            RequestStatus.EXPIRED,
-            expected=(RequestStatus.PENDING_APPROVAL,),
-        )
-        session.add(
-            AuditLog(
-                actor_type=ActorType.SYSTEM,
-                actor_id=None,
-                action="approval.expired",
-                target_type="approval",
-                target_id=str(approval.id),
-                task_id=approval.task_id,
-                request_id=approval.request_id,
-                detail={"expires_at": approval.expires_at.isoformat()},
-            )
-        )
-        expired.append(
-            {
-                "approval_id": approval.id,
-                "request_id": approval.request_id,
-                "task_id": str(approval.task_id),
-                "action_version": None,
-            }
-        )
-        versions.setdefault(approval.task_id, 0)
-    # 超时结果与 approval_resume 动作同事务登记（同一任务只递增一次版本）
-    for task_id, _ in versions.items():
+    for task_id in sorted(by_task, key=str):
         task = await session.get(Task, task_id, with_for_update=True)
-        if task is None or task.status in (
-            TaskStatus.SUCCEEDED,
-            TaskStatus.FAILED,
-            TaskStatus.CANCELLED,
-        ):
+        if task is None or TaskStatus(task.status) is not TaskStatus.WAITING_APPROVAL:
             continue
+        approvals = list(
+            await ApprovalRepository(session).list_by_task(task_id, for_update=True)
+        )
+        changed = False
+        for approval in approvals:
+            if ApprovalStatus(approval.status) != ApprovalStatus.PENDING:
+                continue
+            if approval.expires_at >= now:
+                continue
+            approval.status = ApprovalStatus.EXPIRED
+            approval.decided_at = now
+            approval.comment = approval.comment or "审批超时未处理"
+            await mark_request_status(
+                session,
+                [approval.request_id],
+                RequestStatus.EXPIRED,
+                expected=(RequestStatus.PENDING_APPROVAL,),
+            )
+            session.add(
+                AuditLog(
+                    actor_type=ActorType.SYSTEM,
+                    actor_id=None,
+                    action="approval.expired",
+                    target_type="approval",
+                    target_id=str(approval.id),
+                    task_id=approval.task_id,
+                    request_id=approval.request_id,
+                    detail={"expires_at": approval.expires_at.isoformat()},
+                )
+            )
+            expired.append(
+                {
+                    "approval_id": approval.id,
+                    "request_id": approval.request_id,
+                    "task_id": str(approval.task_id),
+                    "action_version": None,
+                }
+            )
+            changed = True
+        if not changed:
+            continue
+        # 超时结果与 approval_resume 动作同事务登记（同一任务只递增一次版本）
         task.action = "approval_resume"
         task.action_version = int(task.action_version) + 1
         task.status = TaskStatus.QUEUED

@@ -555,9 +555,15 @@ python scripts\eval_retrieval.py         # hit@3 / MRR，低于阈值退出码�
 | clarify 令牌 | 每次澄清中断生成一次性 `resume_token`，API 原子接受一次；重复/迟到提交 409，不污染下一轮 |
 | checkpoint 对账 | 接管时区分：无 checkpoint 失败；仍在原中断则 resume；已进入下一轮/新中断则投影；resume 已消费则用 None 继续；已到 END 则幂等投影 |
 | 恢复扫描 | beat 每 60s 扫描“queued 未投递成功”和“running 租约过期”（先放回 queued），按当前 action 版本重新投递 |
+| 租约放弃 | 未正常投影的 running 任务在退出时 `abandon` 回 queued；running 且租约缺失/过期都会被扫描兜底，不会永久卡住 |
+| snapshot 读取失败 | checkpoint 读取异常不执行图、不判 failed：任务回 queued，扫描重试；只有“确实没有 checkpoint”才判 `CHECKPOINT_MISSING` |
 | 投递失败 | broker 失败不写 failed：保留 queued + action/version，由恢复扫描重投；只有未认领的初始执行异常才允许系统 failed |
 | 结果不确定 | MCP 传输中断/超时写入 `executions.status=unknown`，任务失败码 `EXECUTION_UNKNOWN`；`GET /tasks/{id}/executions?status=unknown` 可查询 |
 | 终态收尾 | 只有成功 Execution 对应的 Request 可 succeeded；未尝试 Request 为 cancelled；策略阻断为 failed；任务终结时 pending 审批由系统置 cancelled |
+
+历史数据升级时，`running` 会回退为 `queued`（action=run、version=1、清租约），
+`waiting_input` 会补齐一次性 `clarify_token` 与 `pending.resume_token`，保证升级后可直接
+被认领/补充参数；终态任务只清理残留租约，不改变状态。
 
 **Langfuse**：配置 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 后，任务在 Langfuse 中呈现为 `trace → 节点 chain → LLM generation` 树，metadata 带 `task_id` / `user_id` / `project_id`；未配置时自动降级，不发起网络请求。
 
