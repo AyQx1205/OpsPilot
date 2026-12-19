@@ -1,0 +1,248 @@
+name: CI
+
+# 只读权限：CI 只需要读取仓库内容，不签发写 Token、不引用 Repository Secrets
+permissions:
+  contents: read
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  # 仅用于 CI Service Container 的临时测试凭证，不是任何真实环境密钥
+  CI_POSTGRES_PASSWORD: "CiOnlyPostgres_9f3Kx2Lm7Qp4Rt8V"
+  CI_REDIS_PASSWORD: "CiOnlyRedis_4t7Yb2Nw9Kx3Lm6P"
+
+jobs:
+  static-and-unit:
+    name: static-and-unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Ruff
+        run: ruff check app tests scripts migrations
+      - name: Mypy
+        run: mypy app
+      - name: Unit tests
+        run: pytest tests/unit -q
+
+  integration:
+    name: integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TEST_POSTGRES_PASSWORD: CiOnlyPostgres_9f3Kx2Lm7Qp4Rt8V
+      TEST_REDIS_PASSWORD: CiOnlyRedis_4t7Yb2Nw9Kx3Lm6P
+      TEST_DATABASE_URL: postgresql+asyncpg://opspilot:CiOnlyPostgres_9f3Kx2Lm7Qp4Rt8V@127.0.0.1:15432/opspilot
+      TEST_REDIS_URL: redis://:CiOnlyRedis_4t7Yb2Nw9Kx3Lm6P@127.0.0.1:16379/0
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: opspilot
+          POSTGRES_PASSWORD: CiOnlyPostgres_9f3Kx2Lm7Qp4Rt8V
+          POSTGRES_DB: opspilot
+        ports:
+          - 127.0.0.1:15432:5432
+        options: >-
+          --health-cmd "pg_isready -U opspilot -d opspilot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:7
+        ports:
+          - 127.0.0.1:16379:6379
+        options: >-
+          --health-cmd "redis-cli -a CiOnlyRedis_4t7Yb2Nw9Kx3Lm6P ping | grep -q PONG || redis-cli ping | grep -q PONG"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Enable Redis password
+        run: |
+          cid="$(docker ps -q --filter 'publish=16379')"
+          test -n "$cid"
+          docker exec "$cid" redis-cli CONFIG SET requirepass "$TEST_REDIS_PASSWORD"
+          docker exec "$cid" redis-cli -a "$TEST_REDIS_PASSWORD" ping | grep -q PONG
+      - name: Full pytest (unit + all integration, including migration DDL)
+        run: pytest -q
+
+  compose-static:
+    name: compose-static
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_POSTGRES_PASSWORD: "CiComposePostgres_7Qm2Vx9Kp4Lw8Nc3"
+      COMPOSE_REDIS_PASSWORD: "CiComposeRedis_5Rt8Yb2Nw9Kx3Lm6"
+      COMPOSE_ADMIN_TOKEN: "CiComposeAdminToken_4Hs7Jd2Kf9Lm5Qp8"
+      COMPOSE_MCP_SERVICE_TOKEN: "CiComposeServiceToken_6Tz3Wb8Nc4Lm9Qp2"
+      COMPOSE_MCP_USER_SECRET: "CiComposeUserSecret_2Vr7Kx4Np9Lm6Qb3"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Compose static tests
+        run: pytest tests/integration/test_compose_env.py -q
+        env:
+          TEST_POSTGRES_PASSWORD: CiComposePostgres_7Qm2Vx9Kp4Lw8Nc3
+          TEST_REDIS_PASSWORD: CiComposeRedis_5Rt8Yb2Nw9Kx3Lm6
+          TEST_ADMIN_TOKEN: CiComposeAdminToken_4Hs7Jd2Kf9Lm5Qp8
+          TEST_MCP_SERVICE_TOKEN: CiComposeServiceToken_6Tz3Wb8Nc4Lm9Qp2
+          TEST_MCP_USER_TOKEN_SECRET: CiComposeUserSecret_2Vr7Kx4Np9Lm6Qb3
+      - name: Build image (no push)
+        run: docker build -f docker/Dockerfile -t "opspilot-ci:${GITHUB_SHA}" .
+      - name: Default Compose publishes no host ports
+        run: |
+          cat > .env.ci <<'EOF'
+          POSTGRES_PASSWORD=CiComposePostgres_7Qm2Vx9Kp4Lw8Nc3
+          REDIS_PASSWORD=CiComposeRedis_5Rt8Yb2Nw9Kx3Lm6
+          ADMIN_TOKEN=CiComposeAdminToken_4Hs7Jd2Kf9Lm5Qp8
+          MCP_SERVICE_TOKEN=CiComposeServiceToken_6Tz3Wb8Nc4Lm9Qp2
+          MCP_USER_TOKEN_SECRET=CiComposeUserSecret_2Vr7Kx4Np9Lm6Qb3
+          EOF
+          docker compose --env-file .env.ci config --format json > rendered-compose.json
+          python - <<'PY'
+          import json
+          data = json.load(open("rendered-compose.json", encoding="utf-8"))
+          bad = [name for name, svc in data["services"].items() if svc.get("ports")]
+          assert not bad, f"default compose must not publish host ports: {bad}"
+          PY
+
+  compose-smoke:
+    name: compose-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [static-and-unit, integration, compose-static]
+    env:
+      COMPOSE_PROJECT_NAME: opspilot-ci-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+      - name: Generate CI-only credentials
+        run: |
+          cat > .env.ci <<'EOF'
+          POSTGRES_PASSWORD=CiSmokePostgres_8Kx2Lm7Qp4Rt9Vb3
+          REDIS_PASSWORD=CiSmokeRedis_3Nw8Yb2Kx6Lm4Qp9
+          ADMIN_TOKEN=CiSmokeAdminToken_7Hs4Jd2Kf8Lm6Qp3
+          MCP_SERVICE_TOKEN=CiSmokeServiceToken_5Tz9Wb3Nc7Lm2Qp6
+          MCP_USER_TOKEN_SECRET=CiSmokeUserSecret_4Vr8Kx2Np6Lm9Qb5
+          EOF
+          chmod 600 .env.ci
+      - name: Build and start isolated stack (dev overlay, no milvus)
+        run: |
+          docker compose --env-file .env.ci -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+      - name: Wait for migrate and healthy services
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 90); do
+            cid="$(docker compose --env-file .env.ci -f docker-compose.yml -f docker-compose.dev.yml ps --all -q migrate || true)"
+            if [ -n "$cid" ]; then
+              test "$(printf '%s\n' "$cid" | wc -l)" -eq 1
+              project="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$cid" 2>/dev/null || true)"
+              if [ "$project" != "$COMPOSE_PROJECT_NAME" ]; then
+                echo "unexpected migrate project: $project" >&2
+                exit 1
+              fi
+              status="$(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null || true)"
+              code="$(docker inspect -f '{{.State.ExitCode}}' "$cid" 2>/dev/null || true)"
+              if [ "$status" = "exited" ] && [ "$code" = "0" ]; then break; fi
+            fi
+            sleep 2
+          done
+          test "${status:-}" = "exited"
+          test "${code:-}" = "0"
+          all_healthy=0
+          for i in $(seq 1 60); do
+            all_healthy=1
+            for svc in api mcp-server postgres redis; do
+              cid="$(docker compose --env-file .env.ci -f docker-compose.yml -f docker-compose.dev.yml ps -q "$svc")"
+              if [ -z "$cid" ]; then all_healthy=0; break; fi
+              health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || true)"
+              if [ "$health" != "healthy" ]; then all_healthy=0; fi
+            done
+            if [ "$all_healthy" = "1" ]; then break; fi
+            sleep 2
+          done
+          test "$all_healthy" = "1"
+      - name: Smoke test API and MCP probes
+        run: |
+          curl -fsS http://127.0.0.1:8000/readyz
+          curl -fsS http://127.0.0.1:8001/healthz
+      - name: Seed demo data twice (idempotent)
+        run: |
+          first="$(docker compose --env-file .env.ci -f docker-compose.yml -f docker-compose.dev.yml exec -T api python scripts/seed_demo.py)"
+          echo "$first"
+          echo "$first" | grep -q "'users': 8"
+          second="$(docker compose --env-file .env.ci -f docker-compose.yml -f docker-compose.dev.yml exec -T api python scripts/seed_demo.py)"
+          echo "$second"
+          echo "$second" | grep -q "'users': 0"
+          echo "$second" | grep -q "'projects': 0"
+      - name: Verify restart recovery (api/mcp/worker/beat)
+        run: |
+          set -euo pipefail
+          for svc in api mcp-server worker beat; do
+            cid="$(docker compose --env-file .env.ci -f docker-compose.yml -f docker-compose.dev.yml ps -q "$svc")"
+            test -n "$cid"
+            docker kill "$cid" >/dev/null
+          done
+          recovered=0
+          for i in $(seq 1 90); do
+            recovered=1
+            for svc in api mcp-server worker beat; do
+              cid="$(docker compose --env-file .env.ci -f docker-compose.yml -f docker-compose.dev.yml ps -q "$svc")"
+              if [ -z "$cid" ]; then recovered=0; break; fi
+              running="$(docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/null || true)"
+              if [ "$running" != "true" ]; then recovered=0; fi
+              if [ "$svc" = "api" ] || [ "$svc" = "mcp-server" ]; then
+                health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid" 2>/dev/null || true)"
+                if [ "$health" != "healthy" ]; then recovered=0; fi
+              fi
+            done
+            if [ "$recovered" = "1" ]; then break; fi
+            sleep 2
+          done
+          test "$recovered" = "1"
+          curl -fsS http://127.0.0.1:8000/readyz
+          curl -fsS http://127.0.0.1:8001/healthz
+      - name: Dump diagnostics on failure
+        if: failure()
+        run: |
+          docker compose --env-file .env.ci -f docker-compose.yml -f docker-compose.dev.yml ps
+          docker compose --env-file .env.ci -f docker-compose.yml -f docker-compose.dev.yml logs --no-color --tail=200
+      - name: Cleanup isolated CI stack only
+        if: always()
+        run: |
+          docker compose --env-file .env.ci -f docker-compose.yml -f docker-compose.dev.yml down -v --remove-orphans
+          rm -f .env.ci rendered-compose.json

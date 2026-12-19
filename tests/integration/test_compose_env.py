@@ -393,3 +393,45 @@ def test_base_compose_rejects_dev_header_and_http_oidc() -> None:
     )["services"]["api"]["environment"]
     with pytest.raises(ValidationError, match="OIDC_JWKS_URL"):
         _settings_from_render(http_env)
+
+
+def test_long_running_services_have_restart_policies() -> None:
+    rendered = _rendered()["services"]
+    for name in ("postgres", "redis", "mcp-server", "api", "worker", "beat"):
+        assert rendered[name].get("restart") == "unless-stopped", name
+    # 迁移必须保持一次性，不能被自动重启
+    assert rendered["migrate"].get("restart") == "no"
+
+
+def test_healthchecks_use_the_right_probes() -> None:
+    rendered = _rendered()["services"]
+
+    def probe(name: str) -> str:
+        health = rendered[name].get("healthcheck") or {}
+        return "\n".join(str(item) for item in health.get("test") or [])
+
+    assert "/readyz" in probe("api")
+    assert "/healthz" in probe("mcp-server")
+    assert "SELECT 1" in probe("postgres")
+    assert "redis-cli" in probe("redis")
+    assert "PONG" in probe("redis")
+    # Worker/Beat 没有可靠的 HTTP 探针，不能继承 8000 端口检查
+    assert rendered["worker"].get("healthcheck") is None
+    assert rendered["beat"].get("healthcheck") is None
+
+
+def test_beat_schedule_is_persisted_on_named_volume() -> None:
+    rendered = _rendered()["services"]["beat"]
+    command = " ".join(str(part) for part in rendered["command"])
+    assert "/app/data/celerybeat-schedule" in command
+    assert "/tmp/celerybeat-schedule" not in command
+    assert any(
+        item.get("source") == "appdata" and item.get("target") == "/app/data"
+        for item in rendered["volumes"]
+    )
+
+
+def test_api_and_worker_have_stop_grace_periods() -> None:
+    rendered = _rendered()["services"]
+    assert rendered["api"].get("stop_grace_period") == "30s"
+    assert rendered["worker"].get("stop_grace_period") in {"60s", "1m0s"}

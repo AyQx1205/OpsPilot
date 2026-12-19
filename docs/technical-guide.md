@@ -289,20 +289,32 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres re
 
 ```powershell
 docker compose up -d --build                              # 默认安全 Compose：不发布任何宿主机端口
-docker compose exec api python -m alembic upgrade head
-docker compose exec api python scripts/seed_demo.py
 docker compose exec api python scripts/ingest_kb.py       # BM25/Milvus 索引与 worker 共享 appdata 卷
 docker compose --profile milvus up -d                     # 可选 standalone Milvus（需 MINIO_ROOT_* 强凭证）
 ```
+
+`migrate` 服务会在启动时自动执行 `alembic upgrade head`，无需再手工执行一次。默认部署**不执行 seed_demo**：生产主数据应由受控初始化/变更流程提供。`seed_demo.py` 在创建数据库连接前要求 `DEMO_ADMIN_ENABLED=true` 且 `APP_ENV=local|test`，`APP_ENV=docker` 会直接非零退出。
 
 本地开发需要从宿主机访问端口时使用 dev overlay：
 
 ```powershell
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec api python scripts/seed_demo.py  # 仅本地演示
 ```
 
 镜像内已包含 `alembic.ini`、`migrations/`、`scripts/`、`knowledge/`，因此上面的命令可直接在容器内执行；
 `.dockerignore` 排除了 `.venv`、`data/`、测试与缓存，避免构建上下文过大。
+
+### 8.2.1 健康检查、重启与恢复
+
+- **liveness**：API `/healthz` 只判断进程存活，不依赖外部组件；**readiness**：API `/readyz` 检查 PostgreSQL 与 Redis，Compose 的 api healthcheck 使用 `/readyz`。MCP `/healthz` 是公开存活探针，`/mcp` 业务路径仍要求 `MCP_SERVICE_TOKEN`。
+- **重启策略**：postgres、redis、mcp-server、api、worker、beat 为 `restart: unless-stopped`；migrate 为 `restart: "no"`（一次性）。API/Worker 分别配置 30s/60s `stop_grace_period`。
+- **Worker/Beat 探针**：两者没有可靠的 HTTP 探针，不再继承 Dockerfile 的 8000 端口 HEALTHCHECK，避免长期 unhealthy；运行状态由 `docker compose ps` 与日志观测。
+- **Beat schedule**：持久化到命名卷 `appdata` 的 `/app/data/celerybeat-schedule`，容器重建后不会丢失周期状态。
+- **Redis 降级**：Redis 不可用时缓存/幂等快路径与 Celery broker 降级，API 的数据库能力仍在；恢复后客户端自动重连，缓存按 TTL 回填。
+- **PostgreSQL 连接池**：`pool_pre_ping` 在取连接时探测，断线后自动重建；`/readyz` 会如实反映数据库不可用。
+- **Worker 崩溃**：Celery 重投消息；任务租约过期后恢复扫描重新入队，`lease_token` fencing 拒绝旧 Worker 写入，执行台账按槽位复用幂等键。
+- **备份**：当前尚无 PostgreSQL 备份/恢复脚本，下一步为 OPS-008；升级前应自行创建数据库快照。
 
 ### 8.3 关键环境变量
 
@@ -392,9 +404,10 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 4. 审批是"整单"粒度，不支持部分通过、转交、加签。
 5. 重复申请窗口内（24h）同内容直接拒绝，未提供"撤销后立即重提"的例外。
 6. 部分成功后整单重试会被 `assert_executable` 拦住（fail-closed 取舍），需重新提交需求。
-7. Compose 全栈尚未在干净机器 `up` 验证；`--profile milvus` 首次启动较慢。
+7. Compose 全栈由 CI 的隔离项目/临时卷冒烟验证；本地开发机若无 Docker daemon 需自备隔离环境。`--profile milvus` 首次启动较慢。
 8. 未实现 `/tasks/{id}/events`、`/tasks/{id}/cancel`、`/audit-logs` 查询接口（审计已写入）。
-9. 覆盖率未接入 CI 门槛。
+9. 覆盖率未接入 CI 门槛（只有 Ruff/Mypy/单元/集成/Compose 静态与冒烟门禁）。
+10. 尚无 PostgreSQL 备份/恢复脚本，计划由 OPS-008 补齐；升级前需自行做数据库快照。
 
 ---
 
@@ -410,6 +423,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 # 数据与检索
 .\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe -m alembic check
+# 演示种子：仅 DEMO_ADMIN_ENABLED=true + APP_ENV=local|test；docker 会非零退出
 .\.venv\Scripts\python.exe scripts\seed_demo.py
 .\.venv\Scripts\python.exe scripts\ingest_kb.py
 .\.venv\Scripts\python.exe scripts\eval_retrieval.py

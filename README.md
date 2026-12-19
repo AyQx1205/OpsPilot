@@ -652,8 +652,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres re
 # 2) 启动完整栈（migrate 会自动执行迁移；不发布任何宿主机端口）
 docker compose up -d --build
 
-# 3) 初始化演示数据与知识库（api 与 worker 共享 appdata 卷）
-docker compose exec api python scripts/seed_demo.py
+# 3) 可选：构建知识库索引（api 与 worker 共享 appdata 卷）
 docker compose exec api python scripts/ingest_kb.py
 
 # 4) 可选：Milvus standalone（需要先在 .env 填 MINIO_ROOT_USER / MINIO_ROOT_PASSWORD）
@@ -665,7 +664,12 @@ docker compose --profile milvus up -d
 
 ```powershell
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+
+# 仅本地演示：dev overlay 的 api 已设置 DEMO_ADMIN_ENABLED=true + APP_ENV=local
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec api python scripts/seed_demo.py
 ```
+
+`seed_demo.py` 是演示初始化工具，不是生产主数据流程：正式默认部署（`APP_ENV=docker`）不会运行它，脚本自身也会在创建数据库连接前检查 `DEMO_ADMIN_ENABLED=true` 且 `APP_ENV=local|test`，否则非零退出。生产主数据应通过受控的初始化/变更流程提供，而不是执行演示种子。
 
 **从旧环境迁移**
 
@@ -739,6 +743,33 @@ python scripts\eval_retrieval.py    # 检索 hit@3 / MRR
 
 更完整的边界说明见 [docs/security-boundary.md](docs/security-boundary.md)。
 
+## 17.1 CI 质量门禁、健康检查与运行恢复
+
+**CI Job（`.github/workflows/ci.yml`，push / pull_request）**
+
+CI 仅使用 `actions/checkout` 与 `actions/setup-python`，并固定到 40 位 commit SHA；顶层权限只读、无 Repository Secrets、无写 Token。
+
+| Job | 内容 |
+|---|---|
+| `static-and-unit` | Ruff、`mypy app`、`pytest tests/unit` |
+| `integration` | PostgreSQL 16 + 带密码 Redis 7 Service Container；运行完整 `pytest`（含 DDL 迁移测试） |
+| `compose-static` | Compose 静态测试、`docker build`（不推送）、默认 Compose 无宿主机端口断言 |
+| `compose-smoke` | 隔离项目名 + 临时卷启动 dev overlay，等待 migrate 成功、API/MCP healthy，验证 `/readyz`/`/healthz`，`seed_demo` 连跑两次验证幂等；失败输出 `docker compose ps`/`logs`，只清理本次 CI 栈 |
+
+本地复现：`ruff check app tests scripts migrations`、`mypy app`、`pytest tests/unit -q`、`pytest tests/integration/test_compose_env.py -q`，以及带 `TEST_DATABASE_URL`/`TEST_REDIS_URL` 的完整 `pytest`。常见失败优先看 Job 内的 compose `ps/logs` 与 Service Container healthcheck。
+
+**部署顺序**：生成 `.env` → `migrate` 成功 → postgres/redis healthy → mcp-server healthy → api/worker/beat 启动。`migrate` 是一次性任务（`restart: "no"`），不会被自动重跑。
+
+**liveness vs readiness**：API `/healthz` 只证明进程存活；`/readyz` 才检查 PostgreSQL/Redis，Compose 用 `/readyz` 做 API 健康检查。MCP `/healthz` 是公开存活探针，业务 `/mcp` 仍要求服务令牌。Worker/Beat 没有可靠的 HTTP 探针，不配置 healthcheck，避免误报 8000 端口 unhealthy。
+
+**自动重启**：postgres、redis、mcp-server、api、worker、beat 使用 `restart: unless-stopped`；迁移保持一次性。API/Worker 配置 `stop_grace_period`（30s/60s）以便 SIGTERM 后优雅退出。Beat schedule 持久化在命名卷 `appdata` 的 `/app/data/celerybeat-schedule`。
+
+**依赖降级**：Redis 不可用时 API 仍可提供只读/数据库能力，缓存、幂等快路径与 Celery broker 降级；恢复后连接池与客户端自动重连，缓存按 TTL 自然回填。PostgreSQL 连接池使用 `pool_pre_ping`，断线后新请求自动重建连接。
+
+**Worker 崩溃**：已投递消息由 Celery ack 语义重投；任务租约到期后恢复扫描重新入队，`lease_token` fencing 拒绝旧 Worker 写入；执行台账按槽位复用幂等键，保证不重复副作用。
+
+**备份恢复**：当前尚无 PostgreSQL 备份/恢复脚本，属于下一步 OPS-008；生产升级前需自行做数据库快照。
+
 ## 18. 已知限制
 
 - 身份仍为开发态方案（可信头 + 共享服务令牌），生产需接入 JWT/OIDC。
@@ -746,7 +777,6 @@ python scripts\eval_retrieval.py    # 检索 hit@3 / MRR
 - `EMBEDDING_MODE=hash` 不是语义向量；语义检索效果需切换 `openai` 并重新 ingest。
 - Milvus Lite 为单进程文件库：API 与 worker 同时写入会互相干扰，生产建议 standalone。
 - 审批粒度为整单：不支持部分通过、转交、加签与双人复核。
-- 未内置 CI：`ruff` / `mypy` / `pytest` / 覆盖率为本地命令，需在流水线中自行接入。
 - 评测数字来自规则实现与冻结场景，不能等同于线上模型指标。
 
 ## 19. 故障排查

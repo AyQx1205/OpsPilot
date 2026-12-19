@@ -61,6 +61,7 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
     healthcheck:
       # 真实认证查询：必须用密码登录成功并执行 SELECT 1，而不只是端口可连
       test:
@@ -82,6 +83,7 @@ services:
     command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
     volumes:
       - redisdata:/data
+    restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
@@ -117,10 +119,12 @@ services:
         condition: service_completed_successfully
     command:
       ["uvicorn", "app.mcp.server.app:create_http_app", "--factory", "--host", "0.0.0.0", "--port", "8001"]
+    restart: unless-stopped
     healthcheck:
       test:
         ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8001/healthz')\""]
       interval: 10s
+      start_period: 20s
       timeout: 3s
       retries: 6
 
@@ -144,10 +148,14 @@ services:
         condition: service_healthy
     command:
       ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    restart: unless-stopped
+    # 收到 SIGTERM 后给在途请求与后台任务留出退出时间
+    stop_grace_period: 30s
     healthcheck:
       test:
-        ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')\""]
+        ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/readyz')\""]
       interval: 10s
+      start_period: 20s
       timeout: 3s
       retries: 6
 
@@ -170,6 +178,9 @@ services:
         condition: service_healthy
     command:
       ["celery", "-A", "app.worker.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    # Worker 没有可靠的 HTTP 探针；不配置 healthcheck，由运行状态/日志观测
 
   beat:
     build:
@@ -177,11 +188,16 @@ services:
       dockerfile: docker/Dockerfile
     container_name: opspilot-beat
     environment: *app-env
+    volumes:
+      # celerybeat schedule 持久化，容器重建后不会重复/丢失周期状态
+      - appdata:/app/data
     depends_on:
       redis:
         condition: service_healthy
     command:
-      ["celery", "-A", "app.worker.celery_app:celery_app", "beat", "--loglevel=info", "--schedule=/tmp/celerybeat-schedule"]
+      ["celery", "-A", "app.worker.celery_app:celery_app", "beat", "--loglevel=info", "--schedule=/app/data/celerybeat-schedule"]
+    restart: unless-stopped
+    # Beat 没有可靠的 HTTP 探针；不配置 healthcheck，避免误报 8000 端口 unhealthy
 
   # ------------------------------ 可选：Milvus standalone ------------------------------
   etcd:
