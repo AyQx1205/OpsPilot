@@ -36,6 +36,7 @@ from app.schemas.request_payload import validate_payload
 Violation = dict[str, Any]
 
 RULE_NAMES: tuple[str, ...] = (
+    "zone_env",
     "project_scope",
     "quota",
     "permission",
@@ -98,6 +99,29 @@ def _payload(draft: dict[str, Any], rule: str) -> tuple[dict[str, Any] | None, l
 
 
 # ------------------------------ 规则 1：项目归属 ------------------------------
+
+
+def check_zone_env(drafts: list[dict[str, Any]]) -> list[Violation]:
+    """资源 zone 必须与 env 空间一致（独立于 Pydantic 的确定性检查）。"""
+    violations: list[Violation] = []
+    for draft in drafts:
+        if draft.get("type") != "resource":
+            continue
+        payload = draft.get("payload") or {}
+        zone = payload.get("zone")
+        if zone is None:
+            continue
+        env = payload.get("env")
+        expected_prefix = "prd-" if env == "prod" else "stg-"
+        if not isinstance(zone, str) or not zone.startswith(expected_prefix):
+            violations.append(
+                _v(
+                    "zone_env",
+                    "ZONE_ENV_MISMATCH",
+                    f"资源 zone={zone} 与 env={env} 不匹配，必须使用 {expected_prefix} 空间",
+                )
+            )
+    return violations
 
 
 def check_project_scope(
@@ -498,6 +522,7 @@ def evaluate(
         }
 
     violations: list[Violation] = []
+    violations.extend(check_zone_env(drafts))
     violations.extend(check_project_scope(drafts, project))
     violations.extend(check_quota(drafts, facts))
     violations.extend(check_permission(drafts, project, facts))

@@ -129,13 +129,15 @@ arguments = {"actor": 1, "resource_type": "vm", "actor_token": token}
 | cpu / memory_gb / disk_gb | number | 是 | 必须与申请单 payload 一致 |
 | count | int (1-5) | 是 | 必须与申请单 payload 一致 |
 | env | `staging`\|`prod` | 是 | 必须与申请单 payload 一致；prod 需更高权限 |
+| zone | str \| null | 否 | 必须与申请单 payload 一致；格式 `stg-N` / `prd-N`，且必须与 env 同空间（staging→`stg-`、prod→`prd-`），否则返回 `ZONE_ENV_MISMATCH`。非空时只从该 zone 取资源，绝不回退到其他 zone；为空时按 env 的 `stg/prd` 前缀选择 |
 | idempotency_key | str | 是 | `{task_id}:{step}:{tool}:{hash}` |
 
 出参 `data`：`{request_id, resource_ids:[...], codes:["vm-stg-0007"], project_id}`。
 权限：actor 为 owner/maintainer/developer；`env=prod` 仅 owner/maintainer。
 审批门禁：申请单类型必须为 `resource`、状态 `approved`、`approvals` 全部 `approved`，且 `applicant_id` 与任务 `user_id` 都等于 actor；执行成功后在同事务内置为 `succeeded`。
+完整绑定：工具用上述全量业务字段重建规范 payload，与 `op_requests.payload` 做**字典相等比较**（包含 `zone` 的显式 None）；缺字段、多字段或任一字段不同都返回 `REQUEST_PAYLOAD_MISMATCH`，不产生资源分配。
 幂等：同 key 直接返回首次结果（`audit_logs` 台账）；同一申请单换 key 再次执行会被拒绝。
-错误：`REQUEST_NOT_APPROVED`、`REQUEST_PAYLOAD_MISMATCH`、`NO_RESOURCE_AVAILABLE`、`QUOTA_EXCEEDED`、`PROJECT_ENV_MISMATCH`。
+错误：`REQUEST_NOT_APPROVED`、`REQUEST_PAYLOAD_MISMATCH`、`ZONE_ENV_MISMATCH`、`NO_RESOURCE_AVAILABLE`、`QUOTA_EXCEEDED`、`PROJECT_ENV_MISMATCH`。
 
 ### 3.2 权限管理
 
@@ -154,7 +156,7 @@ arguments = {"actor": 1, "resource_type": "vm", "actor_token": token}
 | actor / request_id / project_id / user_id / codes / idempotency_key | | 是 | `request_id` 为已审批的权限申请单 |
 | expires_at | datetime \| null | 否 | 必须与申请单 payload 一致 |
 
-行为：校验 actor 具备 `perm.grant` 权限且目标用户是项目成员 → 复核申请单类型/项目/申请人/任务归属/`approvals` → 比对目标用户名、codes 集合与到期时间 → 按目标加事务级 advisory lock 后 upsert `permissions`（活跃唯一约束，重复授予视为幂等成功）。
+行为：校验 actor 具备 `perm.grant` 权限且目标用户是项目成员 → 复核申请单类型/项目/申请人/任务归属/`approvals` → 用 `user_id` 反查用户名，重建 `{target_user, codes(排序去重), expires_at(或 None)}` 的完整规范 payload 与审批内容做字典相等比较 → 按目标加事务级 advisory lock 后 upsert `permissions`（活跃唯一约束，重复授予视为幂等成功）。
 权限申请 payload 的 `codes` 在入库前统一执行 strip、去重、排序；同一权限集合的不同顺序或重复项会得到相同业务指纹。
 出参：`{request_id, user_id, granted:[{code, expires_at, status}], skipped:[...]}`。
 权限：`perm.grant`（仅 owner）；**不可授予高于自身的权限码**（角色级别比较）。
@@ -195,11 +197,13 @@ arguments = {"actor": 1, "resource_type": "vm", "actor_token": token}
 | 入参 | 类型 | 必填 |
 |---|---|---|
 | actor / project_id / service_name / env / version | | 是 |
+| rollback_version | str \| null | prod 必须与已审批 payload 相同；staging 的 None 与省略等价 |
 | change_id | int | 是（必须已存在且 approved） |
 | idempotency_key | str | 是 |
 
-出参：`{deployment_id, change_id, status:"success", accepted_version, previous_version}`。
+出参：`{deployment_id, change_id, status:"success", accepted_version, accepted_rollback_version, previous_version}`。
 权限：`deploy.trigger`；且 `change_id` 对应的申请单必须 `approved`、审批单全部 `approved`，申请人必须是 actor（工具内独立校验，防跳过审批与冒用他人变更单）。
+完整绑定：`service_name`、`env`、`version`、`rollback_version` 四个字段作为一个整体与审批 payload 做字典相等比较；prod 遗漏或篡改回滚版本返回 `CHANGE_PAYLOAD_MISMATCH`。直接 MCP 调用方执行已批准 prod 变更时必须传入相同 `rollback_version`。
 执行成功后把变更单置为 `succeeded` 并写 `executed_at`，同一变更单不能二次部署。
 错误：`CHANGE_NOT_APPROVED`、`CHANGE_PAYLOAD_MISMATCH`、`DEPLOY_IN_PROGRESS`、`VERSION_NOT_AVAILABLE`。
 
@@ -235,6 +239,7 @@ arguments = {"actor": 1, "resource_type": "vm", "actor_token": token}
 | NOT_FOUND | 404 | 资源/项目/变更单不存在 | false |
 | QUOTA_EXCEEDED | 409 | 配额不足 | false |
 | NO_RESOURCE_AVAILABLE | 409 | 无可用规格资源 | true（换规格后可重试，工具层视为 false，由策略层决定） |
+| ZONE_ENV_MISMATCH | 409 | 资源 zone 与 env 空间不一致 | false |
 | PROJECT_ENV_MISMATCH | 409 | 项目环境与请求不一致 | false |
 | ESCALATION_FORBIDDEN | 403 | 越级授权 | false |
 | VERSION_NOT_BUILDABLE | 409 | 版本不存在于可用清单 | false |
@@ -271,7 +276,8 @@ arguments = {"actor": 1, "resource_type": "vm", "actor_token": token}
 | 2 | `create_change_request` 无 `task_id` | 增加必填 `task_id`，并校验任务归属 | `op_requests.task_id` 非空外键，变更单必须挂在一次任务下 |
 | 3 | `trigger_deploy` 返回 `status:"deploying"`，由回读验证 | 同步完成：`deployments.status='success'`，返回 `status:"success"`；变更单置 `succeeded` | 模拟系统无异步执行器；同步完成让"审批→部署→回读"在一次调用内可验证，且天然防二次部署 |
 | 4 | 权限仅描述"`perm.grant`（仅 owner/maintainer）" | 显式能力模型：`ROLE_CAPABILITIES`（角色隐含能力）+ `permissions` 表追加；`CODE_MIN_ROLE` 拦截越级授权 | 让"角色"与"权限码"两类事实都能表达，且越级授予可用单测锁定 |
-| 5 | `create_resource_request` 只按规格筛选资源池 | 额外按 `spec.zone` 的 `stg/prd` 前缀过滤 | 修复"staging 项目占用生产资源"的越界分配 |
+| 5 | `create_resource_request` 只按规格筛选资源池 | 额外按 `spec.zone` 的 `stg/prd` 前缀过滤；审批显式指定 `zone` 时改为精确匹配，不再回退 | 修复"staging 项目占用生产资源"的越界分配，并保证 zone 与审批绑定 |
+| 5.1 | `trigger_deploy` 只比较 service/env/version | 增加必填校验的 `rollback_version`（staging 可为 None），四字段完整字典比较；返回 `accepted_rollback_version` | prod 回滚版本是审批与执行的绑定字段，不能被遗漏或替换 |
 | 6 | `query_operation_history` 入参 `from`/`to` | 改为 `created_from`/`created_to` | `from` 是 Python 关键字，不能作为形参 |
 | 7 | 服务端无独立会话管理 | `server/database.py` 惰性建池，并支持测试注入会话工厂 | 服务端是独立进程；测试不能另起一套连接配置 |
 
@@ -287,4 +293,3 @@ arguments = {"actor": 1, "resource_type": "vm", "actor_token": token}
 ```
 
 工具失败只记入 `errors`，不阻断主流程；`project_id` 为空（用户没给项目）时整段跳过，不发起任何调用。
-

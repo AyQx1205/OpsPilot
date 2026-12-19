@@ -595,6 +595,7 @@ async def test_trigger_deploy_requires_approved_change(mcp_env: Any, db_dsn: str
             service_name="order-service",
             env="prod",
             version="v1.4.0",
+            rollback_version="v1.4.1",
             change_id=change_id,
             idempotency_key="deploy-approved-key-1",
         )
@@ -608,11 +609,13 @@ async def test_trigger_deploy_requires_approved_change(mcp_env: Any, db_dsn: str
             service_name="order-service",
             env="prod",
             version="v1.4.0",
+            rollback_version="v1.4.1",
             change_id=change_id,
             idempotency_key="deploy-approved-key-2",
         )
     assert deployed["ok"] is True, deployed
     assert deployed["data"]["accepted_version"] == "v1.4.0"
+    assert deployed["data"]["accepted_rollback_version"] == "v1.4.1"
     assert deployed["data"]["previous_version"] == "v1.4.1"
     assert deployed["data"]["status"] == "success"
     assert current["data"]["items"][0]["current_version"] == "v1.4.0"

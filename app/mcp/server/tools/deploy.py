@@ -36,6 +36,7 @@ from app.mcp.schemas import (
 from app.mcp.server.guard import (
     ToolContext,
     ToolFailure,
+    ensure_request_payload_matches,
     execute,
     mark_request_executed,
     member_project_ids,
@@ -43,7 +44,7 @@ from app.mcp.server.guard import (
     require_capability,
     require_member,
 )
-from app.schemas.request_payload import DeployPayload
+from app.schemas.request_payload import DeployPayload, validate_payload
 
 PROD_RISK = 3
 STAGING_RISK = 2
@@ -249,23 +250,24 @@ async def _trigger_deploy(params: TriggerDeployInput, ctx: ToolContext) -> dict[
         not_approved_code="CHANGE_NOT_APPROVED",
     )
 
-    # 部署入参必须与已审批的变更单完全一致，防止"审批 A、执行 B"
-    payload = change.payload or {}
-    mismatched = {
-        field: {"approved": payload.get(field), "requested": value}
-        for field, value in (
-            ("service_name", params.service_name),
-            ("env", params.env),
-            ("version", params.version),
-        )
-        if payload.get(field) != value
-    }
-    if mismatched:
-        raise ToolFailure(
-            "CHANGE_PAYLOAD_MISMATCH",
-            f"变更单 {change.request_no} 的申请内容与本次部署入参不一致，拒绝执行",
-            details={"change_id": change.id, "mismatched": mismatched},
-        )
+    # 部署入参必须与已审批变更单的完整 payload 一致（含 rollback_version），
+    # 防止"审批 A、执行 B"或遗漏生产回滚版本
+    approved = validate_payload("deploy", change.payload)
+    requested = validate_payload(
+        "deploy",
+        {
+            "service_name": params.service_name,
+            "env": params.env,
+            "version": params.version,
+            "rollback_version": params.rollback_version,
+        },
+    )
+    ensure_request_payload_matches(
+        change,
+        requested,
+        approved=approved,
+        error_code="CHANGE_PAYLOAD_MISMATCH",
+    )
 
     # 同一服务的部署记录也要加锁，避免不同变更单并发覆盖 current_version
     deployment = await ctx.session.scalar(
@@ -301,6 +303,7 @@ async def _trigger_deploy(params: TriggerDeployInput, ctx: ToolContext) -> dict[
         "change_id": change.id,
         "status": DeploymentStatus.SUCCESS.value,
         "accepted_version": params.version,
+        "accepted_rollback_version": params.rollback_version,
         "previous_version": previous_version,
     }
 
@@ -381,6 +384,7 @@ def register(server: FastMCP) -> None:
         version: str,
         change_id: int,
         idempotency_key: str,
+        rollback_version: str | None = None,
     ) -> dict[str, Any]:
         return await execute(
             "trigger_deploy",
@@ -392,6 +396,7 @@ def register(server: FastMCP) -> None:
                 "service_name": service_name,
                 "env": env,
                 "version": version,
+                "rollback_version": rollback_version,
                 "change_id": change_id,
                 "idempotency_key": idempotency_key,
             },

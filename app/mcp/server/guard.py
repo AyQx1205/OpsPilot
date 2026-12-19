@@ -44,6 +44,7 @@ from app.db.repositories.projects import MemberRepository
 from app.mcp.auth import UserTokenError, verify_user_token
 from app.mcp.schemas import ERROR_CODES, ToolErrorInfo, ToolMeta, ToolResponse
 from app.mcp.server.database import session_scope
+from app.schemas.request_payload import validate_payload
 from app.services.permission_service import has_permission
 
 logger = logging.getLogger(__name__)
@@ -253,18 +254,27 @@ def ensure_request_payload_matches(
     request: OpRequest,
     expected: dict[str, Any],
     *,
-    payload: dict[str, Any] | None = None,
+    approved: dict[str, Any] | None = None,
     error_code: str = "REQUEST_PAYLOAD_MISMATCH",
 ) -> None:
-    """执行入参必须与已审批 payload 一致，防止"审批 A、执行 B"。
+    """完整 payload 相等比较：调用方必须传入该类型的**全量规范字段**。
 
-    `payload` 传入归一化后的申请内容；不传则直接使用申请单原始 payload。
+    两侧都必须是 `validate_payload()` 归一化后的完整结构；不允许只比较
+    当前工具 schema 恰好认识的子集，否则新增/可选字段会被静默遗漏。
+    `approved` 可传入预先归一化的申请内容，未传时按申请单类型重新规范化。
     """
-    approved = payload if payload is not None else (request.payload or {})
+    approved_payload = (
+        approved
+        if approved is not None
+        else validate_payload(request.type.value, request.payload or {})
+    )
     mismatched = {
-        field: {"approved": approved.get(field), "requested": value}
-        for field, value in expected.items()
-        if approved.get(field) != value
+        field: {
+            "approved": approved_payload.get(field),
+            "requested": expected.get(field),
+        }
+        for field in sorted(set(approved_payload) | set(expected))
+        if approved_payload.get(field) != expected.get(field)
     }
     if mismatched:
         raise ToolFailure(

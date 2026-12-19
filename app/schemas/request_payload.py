@@ -9,9 +9,19 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 RequestTypeName = Literal["resource", "permission", "deploy"]
+
+# 资源 zone 的规范格式（不做 zone 主数据表）：stg-1 / stg-2 / prd-1 ...
+ZONE_PATTERN = r"^(?:stg|prd)-[0-9]{1,3}$"
 
 
 class ResourcePayload(BaseModel):
@@ -23,7 +33,21 @@ class ResourcePayload(BaseModel):
     disk_gb: int = Field(default=100, gt=0, le=10000)
     count: int = Field(default=1, ge=1, le=5)
     env: Literal["staging", "prod"] = "staging"
-    zone: str | None = None
+    zone: str | None = Field(
+        default=None, min_length=3, max_length=16, pattern=ZONE_PATTERN
+    )
+
+    @model_validator(mode="after")
+    def _zone_matches_env(self) -> ResourcePayload:
+        """zone 必须属于 env 对应的空间：staging→stg-、prod→prd-。"""
+        if self.zone is None:
+            return self
+        expected_prefix = "prd-" if self.env == "prod" else "stg-"
+        if not self.zone.startswith(expected_prefix):
+            raise ValueError(
+                f"env={self.env} 时 zone 必须以 {expected_prefix} 开头，实际为 {self.zone}"
+            )
+        return self
 
 
 class PermissionPayload(BaseModel):

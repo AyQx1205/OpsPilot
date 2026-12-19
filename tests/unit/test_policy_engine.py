@@ -125,6 +125,7 @@ def test_resource_request_requires_approval_with_risk_two() -> None:
     assert report["approval_required"] is True
     assert blocking_codes(report) == []
     assert {item["rule"] for item in report["rules"]} == {
+        "zone_env",
         "project_scope",
         "quota",
         "permission",

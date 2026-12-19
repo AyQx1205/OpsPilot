@@ -24,6 +24,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core import clock
@@ -741,6 +742,25 @@ async def assert_executable(
 # ------------------------------ 执行台账 ------------------------------
 
 
+async def get_step_success_result(
+    session: AsyncSession, *, tool: str, key: str
+) -> dict[str, Any] | None:
+    """按旧幂等键查找 MCP 成功审计中的 result，用于只读 reconciliation。"""
+    audit = await session.scalar(
+        select(AuditLog)
+        .where(
+            AuditLog.action == f"mcp.{tool}",
+            AuditLog.detail["idempotency_key"].astext == key,
+        )
+        .order_by(AuditLog.id.desc())
+        .limit(1)
+    )
+    if audit is None:
+        return None
+    result = (audit.detail or {}).get("result")
+    return result if isinstance(result, dict) else None
+
+
 async def claim_step(
     session: AsyncSession,
     *,
@@ -751,16 +771,24 @@ async def claim_step(
     key: str,
     args: dict[str, Any],
     expected_lease_token: str | None = None,
-) -> Execution:
+) -> tuple[Execution, bool]:
     """领取一个执行步骤：同键串行化，已成功则直接复用。
 
     传入 `expected_lease_token` 时先校验任务租约，旧 Worker 抛 `LeaseLost` 且零写入。
+    OPS-006：恢复时先按 (task_id, request_id, step_no, tool_name) 查找旧台账，
+    找到则复用其 idempotency_key；新执行才使用调用方计算的新键。
     """
     if expected_lease_token is not None:
         await _assert_lease_fenced(session, task_id=task_id, token=expected_lease_token)
     repository = ExecutionRepository(session)
+    slot = await repository.get_by_slot(
+        task_id=task_id, request_id=request_id, step_no=step_no, tool=tool
+    )
+    legacy_running = slot is not None and slot.status is ExecutionStatus.RUNNING
+    if slot is not None:
+        key = slot.idempotency_key
     await repository.lock_key(key)
-    execution = await repository.get_by_key(key)
+    execution = slot or await repository.get_by_key(key)
     if execution is None:
         execution = Execution(
             task_id=task_id,
@@ -774,16 +802,23 @@ async def claim_step(
             lease_token=expected_lease_token,
         )
         session.add(execution)
+    elif execution.status is ExecutionStatus.UNKNOWN:
+        # 结果不确定的旧台账：保持原键与原状态，等待人工核对
+        return execution, False
+    elif execution.status is ExecutionStatus.RUNNING:
+        # 旧 RUNNING：不在这里改写 payload/attempt，交由调用方做副作用核对；
+        # 绝不以新字段的 args 直接复用旧 key 重试。
+        return execution, True
     elif execution.status != ExecutionStatus.SUCCEEDED:
         if execution.status != ExecutionStatus.RUNNING:
             execution.attempt = int(execution.attempt) + 1
         execution.status = ExecutionStatus.RUNNING
         execution.error_code = None
         execution.error_message = None
-        execution.request_payload = args
+        execution.request_payload = {**args, "idempotency_key": key}
         execution.lease_token = expected_lease_token or execution.lease_token
     await session.flush()
-    return execution
+    return execution, legacy_running
 
 
 async def finish_step(

@@ -117,32 +117,22 @@ async def _grant_permission(params: GrantPermissionInput, ctx: ToolContext) -> d
 
     try:
         approved = validate_payload("permission", request.payload)
+        requested = validate_payload(
+            "permission",
+            {
+                "target_user": target.username,
+                "codes": list(params.codes),
+                "expires_at": params.expires_at,
+            },
+        )
     except ValidationError as exc:
         raise ToolFailure(
             "REQUEST_PAYLOAD_MISMATCH",
             f"申请单 {request.request_no} 的 payload 非法，拒绝执行",
             details={"request_id": request.id},
         ) from exc
-    approved_expires: Any = approved.get("expires_at")
-    if isinstance(approved_expires, str):
-        try:
-            approved_expires = datetime.fromisoformat(approved_expires)
-        except ValueError:
-            # 保留原始字符串，后续比较必然与 datetime/None 不一致，按篡改拒绝
-            approved_expires = approved.get("expires_at")
-    ensure_request_payload_matches(
-        request,
-        {
-            "target_user": target.username,
-            "codes": sorted({str(code) for code in params.codes}),
-            "expires_at": params.expires_at,
-        },
-        payload={
-            **approved,
-            "codes": sorted({str(code) for code in approved.get("codes") or []}),
-            "expires_at": approved_expires,
-        },
-    )
+    # 完整字段比较：target_user（用户名）、codes（排序去重）、expires_at（归一化 ISO）
+    ensure_request_payload_matches(request, requested, approved=approved)
 
     now = clock.now()
     if params.expires_at is not None and params.expires_at <= now:

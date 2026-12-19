@@ -248,6 +248,22 @@ class ApprovalRepository(BaseRepository):
 
 
 class ExecutionRepository(BaseRepository):
+    async def get_by_slot(
+        self, *, task_id: uuid.UUID, request_id: int | None, step_no: int, tool: str
+    ) -> Execution | None:
+        """按执行槽位查找旧台账，用于升级后复用既有 idempotency_key。"""
+        return await self.session.scalar(
+            select(Execution)
+            .where(
+                Execution.task_id == task_id,
+                Execution.request_id == request_id,
+                Execution.step_no == step_no,
+                Execution.tool_name == tool,
+            )
+            .order_by(Execution.id)
+            .limit(1)
+        )
+
     async def get_by_key(self, key: str) -> Execution | None:
         return await self.session.scalar(
             select(Execution).where(Execution.idempotency_key == key)

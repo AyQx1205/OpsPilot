@@ -202,7 +202,7 @@ dev overlay 的宿主端口为 `15432`（PostgreSQL）与 `16379`（Redis），�
 .\.venv\Scripts\python.exe scripts\seed_demo.py
 ```
 
-种子数据是确定性的、可重复执行的幂等 Upsert。`scripts\seed_demo.py` 与 `POST /api/v1/admin/seed` 共用同一套逻辑。
+种子数据是确定性的、可重复执行的幂等 Upsert。`scripts\seed_demo.py` 与 `POST /api/v1/admin/seed` 共用同一套逻辑。后者仅在 `DEMO_ADMIN_ENABLED=true`（local/test）时注册；docker/正式部署不暴露该接口。`reset` 只清流程数据，历史审计保留。
 
 ### 6.6 构建知识库索引
 
@@ -283,6 +283,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `ADMIN_TOKEN` | 空 | 管理接口令牌（请求头 `X-Admin-Token`）。必须为至少 32 位、8 种以上不同字符的随机强凭证，缺失或弱值启动失败 |
+| `DEMO_ADMIN_ENABLED` | `false` | 模拟管理接口（`/admin/seed`、`/admin/reset`）开关。仅 `APP_ENV=local/test` 可开启；docker 开启会启动失败。默认关闭时不注册路由（404 且不出现在 OpenAPI） |
 | `AUTH_MODE` | **必填** | `oidc_jwt` 或 `dev_header`，没有默认值，两种模式互斥且不会自动降级 |
 
 ### 7.4 认证模式与 OIDC
@@ -295,6 +296,7 @@ curl.exe -H "X-User-Id: 1" http://127.0.0.1:8000/api/v1/projects
 | `dev_header` | 只接受 `X-User-Id`；不解析 `Authorization` | 仅 `APP_ENV=local/test`；docker 环境启动失败 |
 
 管理员 `X-Admin-Token` 与上述模式无关：JWT claims、项目 owner、普通用户身份都不能访问 `/api/v1/admin/*`。
+模拟管理接口还要求 `DEMO_ADMIN_ENABLED=true` 且 `APP_ENV=local/test`；默认关闭时路由根本不存在（404），而不是“存在但 403”。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -471,8 +473,8 @@ powershell -File scripts\demo.ps1 -SkipDeploy   # 跳过受变更窗口约束的
 | GET | `/api/v1/approvals`、`/approvals/{id}` | 用户身份 | 审批记录 / 详情 |
 | POST | `/api/v1/approvals/{id}/approve` | 用户身份 | 审批通过（重复处理 `409`，自审批 `403`） |
 | POST | `/api/v1/approvals/{id}/reject` | 用户身份 | 审批拒绝 |
-| POST | `/api/v1/admin/seed` | `X-Admin-Token` | 幂等灌入模拟数据 |
-| POST | `/api/v1/admin/reset` | `X-Admin-Token` | 清空流程与审计数据，保留主数据 |
+| POST | `/api/v1/admin/seed` | `X-Admin-Token`（且 demo 模式） | 幂等灌入模拟数据；默认关闭时 404 |
+| POST | `/api/v1/admin/reset` | `X-Admin-Token`（且 demo 模式） | 清空流程数据，保留主数据与审计；默认关闭时 404 |
 
 OpenAPI 文档：`http://127.0.0.1:8000/docs`（`/openapi.json`）。
 
@@ -500,6 +502,7 @@ MCP Server 是独立进程，使用官方 `mcp` SDK 的 FastMCP 实现，传输�
 - 服务端不信任调用方传入的 `project_id` 与 `actor` 关系，一律重新查库校验成员关系与能力（`app/mcp/server/guard.py`）。
 - 写工具必须带 `idempotency_key`；同 actor、同入参重放返回首次结果（`meta.replayed=true`），换人或换参返回 `IDEMPOTENCY_KEY_REUSED`。
 - `trigger_deploy` 要求变更单已 `approved`，且执行入参必须与已审批的 `payload` 完全一致（`CHANGE_PAYLOAD_MISMATCH` 拒绝），避免“审批 A、执行 B”。
+- **执行事实来源**：Agent 的 execute 节点从数据库重新加载 Task 与全部 `op_requests.payload` 构造执行计划，不再使用 checkpoint 中的 `drafts`；`create_resource_request` 完整比较含 `zone` 的资源字段（zone 必须与 env 同空间，且指定 zone 时精确匹配、不回退），`trigger_deploy` 完整比较 `service_name/env/version/rollback_version`（prod 回滚版本必须与审批一致），`grant_permission` 完整比较目标用户、codes 与 expires_at。旧 `RUNNING` 执行台账恢复时不会用“旧 key + 新参数”重试：有成功审计且参数一致时只读对账，否则转人工核对（`EXECUTION_UNKNOWN`）。
 
 ```powershell
 # 单独启动 MCP 服务
@@ -631,7 +634,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres re
 **默认安全 Compose 与 dev overlay**
 
 - `docker-compose.yml`（默认）：**不发布任何宿主机端口**。适用于生产/网关前置部署，或只在容器内网通过服务名访问。
-- `docker-compose.dev.yml`（本地开发 overlay）：只把本地开发需要的端口发布到 `127.0.0.1`（PostgreSQL `15432`、Redis `16379`、API `8000`、MCP `8001`，启用 milvus profile 时 `19530`），并把应用服务改为 `APP_ENV=local` + `AUTH_MODE=dev_header`。**必须和主文件一起使用**，不单独运行；默认 Compose 仍是 `docker` + `oidc_jwt`。
+- `docker-compose.dev.yml`（本地开发 overlay）：只把本地开发需要的端口发布到 `127.0.0.1`（PostgreSQL `15432`、Redis `16379`、API `8000`、MCP `8001`，启用 milvus profile 时 `19530`），并把应用服务改为 `APP_ENV=local` + `AUTH_MODE=dev_header`；仅为 **api** 服务设置 `DEMO_ADMIN_ENABLED=true`，其余服务保持关闭。**必须和主文件一起使用**，不单独运行；默认 Compose 仍是 `docker` + `oidc_jwt` + demo 管理关闭。
 
 **部署步骤（默认安全 Compose）**
 
@@ -722,7 +725,7 @@ python scripts\eval_retrieval.py    # 检索 hit@3 / MRR
 | 用户 → API | `AUTH_MODE=oidc_jwt` 时校验 Bearer JWT（iss/aud/exp/nbf/签名/JWKS）；`dev_header` 模式仅限 local/test | 生产固定 `oidc_jwt`，IdP 使用非对称签名与受控 JWKS |
 | API / Worker → MCP | 服务令牌 + 短时用户令牌（HMAC） | 定期轮换密钥，限制网络可达范围 |
 | MCP → 业务数据 | 服务端重新校验成员与能力 | 保持“不信任入参”的原则 |
-| 管理接口 | `X-Admin-Token`，恒定时间比较 | 独立鉴权体系与审计 |
+| 管理接口 | 默认不注册；`DEMO_ADMIN_ENABLED=true` 且 local/test 才挂载，并仍要求 `X-Admin-Token` 恒定时间比较 | 生产保持关闭；seed/reset 成功同事务写 SYSTEM 审计，reset 保留历史审计 |
 
 **已落实的控制**
 

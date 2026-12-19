@@ -72,6 +72,13 @@ POLICY_BLOCK_CODES: frozenset[str] = frozenset(
         "REQUEST_MISSING",
         "APPROVAL_REQUIRED",
         "REQUEST_NOT_APPROVED",
+        # OPS-006：申请单与任务映射/载荷不一致时同样 fail-closed
+        "TASK_MISMATCH",
+        "REQUEST_TASK_MISMATCH",
+        "REQUEST_PROJECT_MISMATCH",
+        "REQUEST_MAPPING_INVALID",
+        "REQUEST_PAYLOAD_INVALID",
+        "TARGET_USER_NOT_FOUND",
     }
 )
 

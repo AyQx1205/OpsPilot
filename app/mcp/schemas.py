@@ -14,6 +14,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.request_payload import ZONE_PATTERN
+
 ResourceTypeName = Literal["vm", "db", "k8s_ns"]
 ResourceStatusName = Literal["available", "allocated", "maintenance", "retired"]
 EnvName = Literal["staging", "prod"]
@@ -126,6 +128,9 @@ class CreateResourceRequestInput(_ToolInput):
     disk_gb: float = Field(default=100, gt=0, le=10000)
     count: int = Field(default=1, ge=1, le=5)
     env: EnvName
+    zone: str | None = Field(
+        default=None, min_length=3, max_length=16, pattern=ZONE_PATTERN
+    )
     idempotency_key: str = Field(min_length=8, max_length=160)
 
 
@@ -181,6 +186,7 @@ class TriggerDeployInput(_ToolInput):
     service_name: str = Field(min_length=1, max_length=64)
     env: EnvName
     version: str = Field(pattern=r"^v\d+\.\d+\.\d+$")
+    rollback_version: str | None = Field(default=None, pattern=r"^v\d+\.\d+\.\d+$")
     change_id: int = Field(gt=0)
     idempotency_key: str = Field(min_length=8, max_length=160)
 

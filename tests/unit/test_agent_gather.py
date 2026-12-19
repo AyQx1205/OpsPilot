@@ -147,9 +147,33 @@ async def test_execute_refreshes_evidence_before_precheck(
     async def fake_assert(session: Any, *, task_id: Any, policy: Any) -> None:
         raise wf.ExecutionBlocked("QUOTA_EXCEEDED", "配额不足")
 
+    async def fake_load(
+        factory: Any, *, task_id: Any, state: dict[str, Any]
+    ) -> tuple[list[dict[str, Any]], list[int], int, dict[str, Any] | None]:
+        return (
+            [
+                {
+                    "type": "resource",
+                    "payload": {
+                        "resource_type": "vm",
+                        "cpu": 4,
+                        "memory_gb": 8,
+                        "disk_gb": 100,
+                        "count": 1,
+                        "env": "staging",
+                        "zone": None,
+                    },
+                }
+            ],
+            [10],
+            1,
+            None,
+        )
+
     monkeypatch.setattr(execution_nodes.wf, "transaction", fake_transaction)
     monkeypatch.setattr(execution_nodes.wf, "evaluate_task", fake_evaluate)
     monkeypatch.setattr(execution_nodes.wf, "assert_executable", fake_assert)
+    monkeypatch.setattr(execution_nodes, "_load_canonical_drafts", fake_load)
 
     state = {
         "task_id": "11111111-1111-1111-1111-111111111111",

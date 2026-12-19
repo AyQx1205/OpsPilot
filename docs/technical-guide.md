@@ -250,6 +250,8 @@ Worker: run_workflow
 
 关键约束：`executions.idempotency_key` 唯一、`approvals` 的"每申请单最多一条 pending"部分唯一索引、`tasks.id` 同时是 LangGraph 的 `thread_id`（UUID）。
 
+`audit_logs` 为 append-only 证据：模拟管理接口 `reset` 只删除流程表（`executions`、`approvals`、`op_requests`、`task_events`、`tasks`），不会删除审计；`seed`/`reset` 成功时在同一事务追加 `admin.seed.completed` / `admin.reset.completed`（SYSTEM，detail 仅计数）。
+
 ### 7.2 状态机
 
 ```
@@ -310,6 +312,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 | `REDIS_HOST` / `REDIS_PORT` / `REDIS_DB` / `REDIS_USERNAME` | Redis 组件配置 | 主入口；密码为 `REDIS_PASSWORD`（必填强值），缓存/锁/Celery 共用 |
 | `DATABASE_URL` / `REDIS_URL` | 兼容覆盖入口 | 显式给出时优先；密码必须自行 percent-encode 且通过强校验 |
 | `ADMIN_TOKEN` / `MCP_SERVICE_TOKEN` / `MCP_USER_TOKEN_SECRET` | 五类凭证中的三类 | 任何环境都必须为非默认强值（≥32 位、≥8 种不同字符，不含空白/控制字符） |
+| `DEMO_ADMIN_ENABLED` | 模拟管理接口开关 | 默认 `false`；仅 local/test 可开启，`APP_ENV=docker` 开启会启动失败；关闭时 `/admin/seed`、`/admin/reset` 不注册（404 且不出现在 OpenAPI） |
 | `POSTGRES_PASSWORD` / `REDIS_PASSWORD` | 五类凭证中的两类 | 原始密码可含 `@ : / ? # % + =` 等特殊字符，组件变量由程序自动编码；同样需满足 ≥32 位、≥8 种不同字符 |
 | `AUTH_MODE` | REST 认证模式 | **必填**：`oidc_jwt`（生产，忽略 `X-User-Id`）或 `dev_header`（仅 local/test） |
 | `OIDC_ISSUER` / `OIDC_AUDIENCE` / `OIDC_JWKS_URL` | OIDC 资源服务器参数 | `oidc_jwt` 时必填；docker 强制 HTTPS（HTTP 启动失败），local/test 可显式 HTTP；JWKS 只取该地址，`jku`/`x5u` 忽略 |
