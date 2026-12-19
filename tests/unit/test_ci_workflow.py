@@ -5,8 +5,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import yaml
+
+from app.core.config import validate_secret
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
 
@@ -123,3 +126,82 @@ def test_compose_jobs_build_and_smoke_with_isolated_project() -> None:
     assert "--profile milvus" not in smoke_cmds
     # 失败时必须输出诊断信息
     assert "logs --no-color" in smoke_cmds
+
+
+CREDENTIAL_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("ADMIN_TOKEN", "ADMIN_TOKEN"),
+    ("MCP_SERVICE_TOKEN", "MCP_SERVICE_TOKEN"),
+    ("MCP_USER_TOKEN_SECRET", "MCP_USER_TOKEN_SECRET"),
+    ("MCP_USER_SECRET", "MCP_USER_TOKEN_SECRET"),
+    ("POSTGRES_PASSWORD", "POSTGRES_PASSWORD"),
+    ("REDIS_PASSWORD", "REDIS_PASSWORD"),
+)
+
+
+def _canonical_credential_name(name: str) -> str | None:
+    for suffix, canonical in CREDENTIAL_SUFFIXES:
+        if name.endswith(suffix):
+            return canonical
+    return None
+
+
+def _collect_credential_values(data: dict[str, Any]) -> dict[tuple[str, str], str]:
+    """收集 Job env、Service env、Step env 与 heredoc 中硬编码的 CI 凭证。"""
+    found: dict[tuple[str, str], str] = {}
+
+    def collect(source: str, mapping: Any) -> None:
+        if not isinstance(mapping, dict):
+            return
+        for name, value in mapping.items():
+            if not isinstance(value, str):
+                continue
+            canonical = _canonical_credential_name(str(name))
+            if canonical is not None:
+                found[(source, str(name))] = value
+            # URL 内嵌密码同样属于 CI 凭证，必须单独校验强度
+            for url_name, password_name in (
+                ("TEST_DATABASE_URL", "POSTGRES_PASSWORD"),
+                ("TEST_REDIS_URL", "REDIS_PASSWORD"),
+            ):
+                if str(name) != url_name:
+                    continue
+                parts = urlsplit(value)
+                if parts.password:
+                    found[(f"{source}.{url_name}.password", password_name)] = unquote(
+                        parts.password
+                    )
+
+    for job_name, job in data["jobs"].items():
+        collect(f"{job_name}.env", job.get("env"))
+        for service_name, service in (job.get("services") or {}).items():
+            collect(f"{job_name}.services.{service_name}", service.get("env"))
+        for index, step in enumerate(job.get("steps") or []):
+            collect(f"{job_name}.steps[{index}].env", step.get("env"))
+            run = step.get("run")
+            if not isinstance(run, str):
+                continue
+            for line in run.splitlines():
+                match = re.match(r"^([A-Z][A-Z0-9_]*)=(\S+)$", line.strip())
+                if match is not None:
+                    collect(
+                        f"{job_name}.steps[{index}].run",
+                        {match.group(1): match.group(2)},
+                    )
+    return found
+
+
+def test_all_ci_credentials_pass_project_validate_secret() -> None:
+    _, data = load()
+    credentials = _collect_credential_values(data)
+    assert len(credentials) >= 10, "未收集到足够的 CI 临时凭证"
+
+    for (source, name), value in credentials.items():
+        canonical = _canonical_credential_name(name)
+        assert canonical is not None
+        try:
+            validate_secret(canonical, value)
+        except ValueError as exc:
+            # 只报告变量来源与名称，不打印凭证原文
+            raise AssertionError(
+                f"{source}:{name} 未通过项目 validate_secret：{exc}"
+            ) from None

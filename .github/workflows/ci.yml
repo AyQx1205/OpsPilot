@@ -15,8 +15,8 @@ concurrency:
 env:
   PYTHON_VERSION: "3.12"
   # 仅用于 CI Service Container 的临时测试凭证，不是任何真实环境密钥
-  CI_POSTGRES_PASSWORD: "CiOnlyPostgres_9f3Kx2Lm7Qp4Rt8V"
-  CI_REDIS_PASSWORD: "CiOnlyRedis_4t7Yb2Nw9Kx3Lm6P"
+  CI_POSTGRES_PASSWORD: "ZBIyK-SDk5eV9_AeV2jLn9B5kfcIvAJFWXTTw4X1q0cLLVSeG"
+  CI_REDIS_PASSWORD: "Z085B1oCjn_lrrqK7ePPOkHkyl7vrTM6m7L9EYRqtbK238n1h"
 
 jobs:
   static-and-unit:
@@ -45,16 +45,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      TEST_POSTGRES_PASSWORD: CiOnlyPostgres_9f3Kx2Lm7Qp4Rt8V
-      TEST_REDIS_PASSWORD: CiOnlyRedis_4t7Yb2Nw9Kx3Lm6P
-      TEST_DATABASE_URL: postgresql+asyncpg://opspilot:CiOnlyPostgres_9f3Kx2Lm7Qp4Rt8V@127.0.0.1:15432/opspilot
-      TEST_REDIS_URL: redis://:CiOnlyRedis_4t7Yb2Nw9Kx3Lm6P@127.0.0.1:16379/0
+      TEST_POSTGRES_PASSWORD: ZBIyK-SDk5eV9_AeV2jLn9B5kfcIvAJFWXTTw4X1q0cLLVSeG
+      TEST_REDIS_PASSWORD: Z085B1oCjn_lrrqK7ePPOkHkyl7vrTM6m7L9EYRqtbK238n1h
+      TEST_DATABASE_URL: postgresql+asyncpg://opspilot:ZBIyK-SDk5eV9_AeV2jLn9B5kfcIvAJFWXTTw4X1q0cLLVSeG@127.0.0.1:15432/opspilot
+      TEST_REDIS_URL: redis://:Z085B1oCjn_lrrqK7ePPOkHkyl7vrTM6m7L9EYRqtbK238n1h@127.0.0.1:16379/0
     services:
       postgres:
         image: postgres:16
         env:
           POSTGRES_USER: opspilot
-          POSTGRES_PASSWORD: CiOnlyPostgres_9f3Kx2Lm7Qp4Rt8V
+          POSTGRES_PASSWORD: ZBIyK-SDk5eV9_AeV2jLn9B5kfcIvAJFWXTTw4X1q0cLLVSeG
           POSTGRES_DB: opspilot
         ports:
           - 127.0.0.1:15432:5432
@@ -68,7 +68,7 @@ jobs:
         ports:
           - 127.0.0.1:16379:6379
         options: >-
-          --health-cmd "redis-cli -a CiOnlyRedis_4t7Yb2Nw9Kx3Lm6P ping | grep -q PONG || redis-cli ping | grep -q PONG"
+          --health-cmd "redis-cli -a Z085B1oCjn_lrrqK7ePPOkHkyl7vrTM6m7L9EYRqtbK238n1h ping | grep -q PONG || redis-cli ping | grep -q PONG"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
@@ -96,11 +96,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      COMPOSE_POSTGRES_PASSWORD: "CiComposePostgres_7Qm2Vx9Kp4Lw8Nc3"
-      COMPOSE_REDIS_PASSWORD: "CiComposeRedis_5Rt8Yb2Nw9Kx3Lm6"
-      COMPOSE_ADMIN_TOKEN: "CiComposeAdminToken_4Hs7Jd2Kf9Lm5Qp8"
-      COMPOSE_MCP_SERVICE_TOKEN: "CiComposeServiceToken_6Tz3Wb8Nc4Lm9Qp2"
-      COMPOSE_MCP_USER_SECRET: "CiComposeUserSecret_2Vr7Kx4Np9Lm6Qb3"
+      COMPOSE_POSTGRES_PASSWORD: "ZBIyK-SDk5eV9_AeV2jLn9B5kfcIvAJFWXTTw4X1q0cLLVSeG"
+      COMPOSE_REDIS_PASSWORD: "Z085B1oCjn_lrrqK7ePPOkHkyl7vrTM6m7L9EYRqtbK238n1h"
+      COMPOSE_ADMIN_TOKEN: "ZLLzul75_bQWCtA3BvvYExelSQzMTkbRonY1xtMXgn3u43kPg"
+      COMPOSE_MCP_SERVICE_TOKEN: "Zs-7MiYJHn9RwB-cYLZLMSGb6ka1Av0LL3_prx3ciwxAk_bY2"
+      COMPOSE_MCP_USER_SECRET: "ZAGBUuKdJNx0qqh79IwgczAsCJ8WNtpFz316t5AKoThmo26NI"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
@@ -114,21 +114,21 @@ jobs:
       - name: Compose static tests
         run: pytest tests/integration/test_compose_env.py -q
         env:
-          TEST_POSTGRES_PASSWORD: CiComposePostgres_7Qm2Vx9Kp4Lw8Nc3
-          TEST_REDIS_PASSWORD: CiComposeRedis_5Rt8Yb2Nw9Kx3Lm6
-          TEST_ADMIN_TOKEN: CiComposeAdminToken_4Hs7Jd2Kf9Lm5Qp8
-          TEST_MCP_SERVICE_TOKEN: CiComposeServiceToken_6Tz3Wb8Nc4Lm9Qp2
-          TEST_MCP_USER_TOKEN_SECRET: CiComposeUserSecret_2Vr7Kx4Np9Lm6Qb3
+          TEST_POSTGRES_PASSWORD: ZBIyK-SDk5eV9_AeV2jLn9B5kfcIvAJFWXTTw4X1q0cLLVSeG
+          TEST_REDIS_PASSWORD: Z085B1oCjn_lrrqK7ePPOkHkyl7vrTM6m7L9EYRqtbK238n1h
+          TEST_ADMIN_TOKEN: ZLLzul75_bQWCtA3BvvYExelSQzMTkbRonY1xtMXgn3u43kPg
+          TEST_MCP_SERVICE_TOKEN: Zs-7MiYJHn9RwB-cYLZLMSGb6ka1Av0LL3_prx3ciwxAk_bY2
+          TEST_MCP_USER_TOKEN_SECRET: ZAGBUuKdJNx0qqh79IwgczAsCJ8WNtpFz316t5AKoThmo26NI
       - name: Build image (no push)
         run: docker build -f docker/Dockerfile -t "opspilot-ci:${GITHUB_SHA}" .
       - name: Default Compose publishes no host ports
         run: |
           cat > .env.ci <<'EOF'
-          POSTGRES_PASSWORD=CiComposePostgres_7Qm2Vx9Kp4Lw8Nc3
-          REDIS_PASSWORD=CiComposeRedis_5Rt8Yb2Nw9Kx3Lm6
-          ADMIN_TOKEN=CiComposeAdminToken_4Hs7Jd2Kf9Lm5Qp8
-          MCP_SERVICE_TOKEN=CiComposeServiceToken_6Tz3Wb8Nc4Lm9Qp2
-          MCP_USER_TOKEN_SECRET=CiComposeUserSecret_2Vr7Kx4Np9Lm6Qb3
+          POSTGRES_PASSWORD=ZBIyK-SDk5eV9_AeV2jLn9B5kfcIvAJFWXTTw4X1q0cLLVSeG
+          REDIS_PASSWORD=Z085B1oCjn_lrrqK7ePPOkHkyl7vrTM6m7L9EYRqtbK238n1h
+          ADMIN_TOKEN=ZLLzul75_bQWCtA3BvvYExelSQzMTkbRonY1xtMXgn3u43kPg
+          MCP_SERVICE_TOKEN=Zs-7MiYJHn9RwB-cYLZLMSGb6ka1Av0LL3_prx3ciwxAk_bY2
+          MCP_USER_TOKEN_SECRET=ZAGBUuKdJNx0qqh79IwgczAsCJ8WNtpFz316t5AKoThmo26NI
           EOF
           docker compose --env-file .env.ci config --format json > rendered-compose.json
           python - <<'PY'
@@ -153,11 +153,11 @@ jobs:
       - name: Generate CI-only credentials
         run: |
           cat > .env.ci <<'EOF'
-          POSTGRES_PASSWORD=CiSmokePostgres_8Kx2Lm7Qp4Rt9Vb3
-          REDIS_PASSWORD=CiSmokeRedis_3Nw8Yb2Kx6Lm4Qp9
-          ADMIN_TOKEN=CiSmokeAdminToken_7Hs4Jd2Kf8Lm6Qp3
-          MCP_SERVICE_TOKEN=CiSmokeServiceToken_5Tz9Wb3Nc7Lm2Qp6
-          MCP_USER_TOKEN_SECRET=CiSmokeUserSecret_4Vr8Kx2Np6Lm9Qb5
+          POSTGRES_PASSWORD=ZBIyK-SDk5eV9_AeV2jLn9B5kfcIvAJFWXTTw4X1q0cLLVSeG
+          REDIS_PASSWORD=Z085B1oCjn_lrrqK7ePPOkHkyl7vrTM6m7L9EYRqtbK238n1h
+          ADMIN_TOKEN=ZLLzul75_bQWCtA3BvvYExelSQzMTkbRonY1xtMXgn3u43kPg
+          MCP_SERVICE_TOKEN=Zs-7MiYJHn9RwB-cYLZLMSGb6ka1Av0LL3_prx3ciwxAk_bY2
+          MCP_USER_TOKEN_SECRET=ZAGBUuKdJNx0qqh79IwgczAsCJ8WNtpFz316t5AKoThmo26NI
           EOF
           chmod 600 .env.ci
       - name: Build and start isolated stack (dev overlay, no milvus)
