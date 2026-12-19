@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from conftest import TEST_MCP_USER_TOKEN_SECRET
 from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 from sqlalchemy import delete, func, select
@@ -28,6 +29,7 @@ from app.db.models.enums import (
 )
 from app.db.models.workflow import Approval, OpRequest, Task
 from app.db.session import Database
+from app.mcp.auth import mint_user_token
 from app.mcp.server import database as mcp_database
 from app.mcp.server.app import mcp
 from app.services.seed_service import seed_all
@@ -63,6 +65,11 @@ class Caller:
         await self._stack.aclose()
 
     async def call(self, name: str, **arguments: Any) -> dict[str, Any]:
+        actor = arguments.get("actor")
+        if isinstance(actor, int) and "actor_token" not in arguments:
+            arguments["actor_token"] = mint_user_token(
+                actor, tool=name, secret=TEST_MCP_USER_TOKEN_SECRET
+            )
         assert self._session is not None
         payload = (await self._session.call_tool(name, arguments)).structuredContent
         assert isinstance(payload, dict), f"{name} 返回结构异常"
@@ -216,21 +223,25 @@ async def test_change_number_keeps_increasing_after_delete(database: Database) -
             )
         )
 
-    def arguments(key: str) -> dict[str, Any]:
+    def arguments(key: str, version: str) -> dict[str, Any]:
         return {
             "actor": BOB,
             "task_id": str(task_id),
             "project_id": PROJ_A,
             "service_name": "order-service",
             "env": "staging",
-            "version": "v1.4.2",
+            "version": version,
             "reason": "单号回归",
             "idempotency_key": key,
         }
 
     async with Caller() as caller:
-        first = await caller.call("create_change_request", **arguments("chg-seq-0001"))
-        second = await caller.call("create_change_request", **arguments("chg-seq-0002"))
+        first = await caller.call(
+            "create_change_request", **arguments("chg-seq-0001", "v1.3.9")
+        )
+        second = await caller.call(
+            "create_change_request", **arguments("chg-seq-0002", "v1.4.0")
+        )
     assert first["ok"] is True, first
     assert second["ok"] is True, second
     second_seq = int(second["data"]["request_no"][-4:])
@@ -241,7 +252,9 @@ async def test_change_number_keeps_increasing_after_delete(database: Database) -
         )
 
     async with Caller() as caller:
-        third = await caller.call("create_change_request", **arguments("chg-seq-0003"))
+        third = await caller.call(
+            "create_change_request", **arguments("chg-seq-0003", "v1.4.1")
+        )
     assert third["ok"] is True, third
     assert int(third["data"]["request_no"][-4:]) == second_seq + 1
 

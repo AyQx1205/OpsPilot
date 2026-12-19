@@ -1,7 +1,7 @@
 ﻿# OpsPilot 端到端演示脚本（Windows PowerShell）
 #
 # 前置：
-#   1. docker compose up -d postgres redis
+#   1. docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
 #   2. 起 API（8000）、MCP（8001）；TASK_TRIGGER=celery 时还需 worker/beat
 #   3. python -m alembic upgrade head; python scripts/seed_demo.py; python scripts/ingest_kb.py
 #
@@ -17,12 +17,16 @@
 
 param(
     [string]$BaseUrl = "http://127.0.0.1:8000",
-    [string]$AdminToken = "dev-admin-token",
+    # 不再提供弱默认值：默认取环境变量 ADMIN_TOKEN，未设置时脚本直接报错
+    [string]$AdminToken = $env:ADMIN_TOKEN,
     [int]$TimeoutSeconds = 90,
     [switch]$SkipDeploy
 )
 
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($AdminToken)) {
+    throw "缺少管理员令牌：请设置环境变量 ADMIN_TOKEN 或传入 -AdminToken（不使用弱默认值）"
+}
 $Api = "$BaseUrl/api/v1"
 
 function Write-Step([string]$Text) {

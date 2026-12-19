@@ -3,7 +3,8 @@
 流程：
 1. 把 `status='pending'` 且已过 `expires_at` 的审批单置为 `expired`，同步把申请单置为 `expired`；
 2. 写 `audit_logs(action='approval.expired')`；
-3. 可选地用 `{"decision": "timeout"}` 恢复对应工作流，让任务正常收尾为 failed。
+3. 可选地发送固定的 `{"approval_resume": true}` 唤醒信号，让工作流读取已落库的
+   超时结果并收尾为 failed(`APPROVAL_TIMEOUT`)；信号本身不含任何决定内容。
 
 用法：
     python scripts/expire_approvals.py            # 只过期，不恢复工作流
@@ -41,7 +42,9 @@ async def expire_approvals(settings: Settings, *, resume: bool) -> list[dict[str
             task_id = str(item["task_id"])
             try:
                 await resume_with_approval(
-                    task_id, "timeout", approver_id=0, comment="审批超时", settings=settings
+                    task_id,
+                    action_version=int(item.get("action_version") or 0),
+                    settings=settings,
                 )
                 print(f"  resumed task {task_id} -> timeout")
             except Exception as exc:  # 恢复失败不影响过期结果，人工可重试
@@ -53,7 +56,7 @@ async def expire_approvals(settings: Settings, *, resume: bool) -> list[dict[str
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="把超时的待审批单据置为 expired")
-    parser.add_argument("--resume", action="store_true", help="过期后恢复工作流（decision=timeout）")
+    parser.add_argument("--resume", action="store_true", help="过期后发送唤醒信号恢复工作流")
     args = parser.parse_args()
     settings = get_settings()
     asyncio.run(expire_approvals(settings, resume=args.resume))

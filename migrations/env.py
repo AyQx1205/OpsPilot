@@ -30,7 +30,7 @@ def _database_url() -> str:
     override = config.attributes.get("sqlalchemy_url")
     if override:
         return str(override)
-    return get_settings().database_url
+    return get_settings().sqlalchemy_database_url
 
 
 def run_migrations_offline() -> None:

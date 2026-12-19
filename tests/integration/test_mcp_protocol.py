@@ -46,7 +46,12 @@ async def test_streamable_http_session(settings: Any, clean_db: None) -> None:
         assert unauthorized.status_code == 401
 
         client = MCPToolClient(
-            url=f"{base_url}/mcp", token=settings.mcp_service_token, timeout=10
+            url=f"{base_url}/mcp",
+            token=settings.mcp_service_token.get_secret_value(),
+            timeout=10,
+            user_id=3,
+            user_token_secret=settings.mcp_user_token_secret.get_secret_value(),
+            user_token_ttl_seconds=settings.mcp_user_token_ttl_seconds,
         )
         try:
             names = await client.list_tools()
@@ -54,7 +59,7 @@ async def test_streamable_http_session(settings: Any, clean_db: None) -> None:
 
             data = await client.call_tool(
                 "query_resource",
-                {"actor": 1, "resource_type": "vm", "status": "available"},
+                {"actor": 3, "resource_type": "vm", "status": "available"},
             )
             assert data["total"] == 5
 

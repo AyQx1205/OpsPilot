@@ -32,8 +32,12 @@ def build_settings(tmp_path: Path, **overrides: object) -> Settings:
     base: dict[str, object] = {
         "_env_file": None,
         "app_env": AppEnv.TEST,
-        "database_url": "postgresql+asyncpg://opspilot:opspilot@127.0.0.1:15432/opspilot_test",
-        "redis_url": "redis://127.0.0.1:16379/0",
+        "auth_mode": "dev_header",
+        "database_url": (
+            "postgresql+asyncpg://opspilot:Kx8Qm3Vz7Rp2Lc6Nb9Wt4Hs1Jd5Gf0Ya"
+            "@127.0.0.1:15432/opspilot_test"
+        ),
+        "redis_url": "redis://:Vq3Zp8Km2Xr7Nc4Wb9Lt1Hs5Jd6Gf0Ya@127.0.0.1:16379/0",
         "vector_db_uri": str(tmp_path / "milvus.db"),
         "vector_db_collection": "kb_test",
         "embedding_dim": 64,

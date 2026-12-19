@@ -5,19 +5,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from datetime import timedelta
 from typing import Any
 
 import httpx
 import pytest
 from sqlalchemy import func, select
 
-from app.agent.runner import run_task
+from app.agent.runner import ApprovalNotResolved, StaleAction, run_task
+from app.core import clock
 from app.core.config import Settings
 from app.core.errors import ConflictError
 from app.core.redis import RedisClient
-from app.db.models.enums import RequestStatus, TaskStatus
-from app.db.models.workflow import OpRequest, Task
+from app.db.models.enums import (
+    ApprovalStatus,
+    RequestStatus,
+    RequestType,
+    TaskStatus,
+    UserRole,
+)
+from app.db.models.workflow import Approval, OpRequest, Task
 from app.db.session import Database
 from app.main import create_app
 from app.services import workflow_service as wf
@@ -100,7 +109,7 @@ async def test_clarify_rejects_non_waiting_input(
 
     response = await api.post(
         f"/api/v1/tasks/{task_id}/clarify",
-        json={"values": CLARIFY_VALUES},
+        json={"values": CLARIFY_VALUES, "resume_token": "any-token-value"},
         headers=headers(BOB),
     )
 
@@ -112,60 +121,182 @@ async def test_clarify_rejects_non_waiting_input(
 async def test_clarify_accepts_waiting_input(
     api: Any, database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    token = "clarify-token-accept-1"
     task_id = await _create_task(
-        database, status=TaskStatus.WAITING_INPUT, pending={"type": "clarify"}
+        database,
+        status=TaskStatus.WAITING_INPUT,
+        pending={"type": "clarify", "resume_token": token},
     )
-    calls: list[tuple[str, dict[str, Any]]] = []
+    async with database.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        task.clarify_token = token
+    calls: list[tuple[str, int]] = []
     monkeypatch.setattr(
         "app.api.v1.tasks.enqueue_clarify",
-        lambda task, values, settings, background: calls.append((task, values)),
+        lambda task, version, settings, background: calls.append((task, version)),
     )
 
     response = await api.post(
         f"/api/v1/tasks/{task_id}/clarify",
-        json={"values": CLARIFY_VALUES},
+        json={"values": CLARIFY_VALUES, "resume_token": token},
         headers=headers(BOB),
     )
 
     assert response.status_code == 202
     assert len(calls) == 1
     assert calls[0][0] == str(task_id)
-    assert calls[0][1] == CLARIFY_VALUES
+    assert calls[0][1] >= 1
 
 
-async def test_runner_rejects_mismatched_interrupt(
+async def test_clarify_token_is_single_use(
+    api: Any, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一个 resume_token 只能接受一次；迟到的重复提交返回 409 且不产生第二个动作。"""
+    token = "clarify-token-single-use"
+    task_id = await _create_task(
+        database,
+        status=TaskStatus.WAITING_INPUT,
+        pending={"type": "clarify", "resume_token": token},
+    )
+    async with database.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        task.clarify_token = token
+        task.action = "idle"
+        task.action_version = 2
+    calls: list[int] = []
+    monkeypatch.setattr(
+        "app.api.v1.tasks.enqueue_clarify",
+        lambda task, version, settings, background: calls.append(version),
+    )
+
+    first, replay = await asyncio.gather(
+        api.post(
+            f"/api/v1/tasks/{task_id}/clarify",
+            json={"values": CLARIFY_VALUES, "resume_token": token},
+            headers=headers(BOB),
+        ),
+        api.post(
+            f"/api/v1/tasks/{task_id}/clarify",
+            json={"values": CLARIFY_VALUES, "resume_token": token},
+            headers=headers(BOB),
+        ),
+    )
+    codes = sorted([first.status_code, replay.status_code])
+    assert codes == [202, 409], (first.text, replay.text)
+    assert len(calls) == 1
+
+    async with database.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        assert task.action == "clarify_resume"
+        assert task.action_version == 3
+        assert task.clarify_token is None
+
+
+async def test_runner_rejects_mismatched_action(
     database: Database, settings: Settings
 ) -> None:
+    # action=clarify_resume 但任务实际在等待审批 → 409
     approval_task = await _create_task(
         database, status=TaskStatus.WAITING_APPROVAL, pending={"type": "approval"}
     )
+    async with database.session() as session:
+        task = await session.get(Task, approval_task)
+        assert task is not None
+        task.action = "clarify_resume"
+        task.action_version = 1
     with pytest.raises(ConflictError) as approval_mismatch:
-        await run_task(
-            str(approval_task),
-            {"values": CLARIFY_VALUES},
-            settings=settings,
-        )
+        await run_task(str(approval_task), settings=settings)
     assert approval_mismatch.value.code == "TASK_NOT_RESUMABLE"
 
+    # action=approval_resume 但任务实际在等待澄清 → 409
     clarify_task = await _create_task(
         database, status=TaskStatus.WAITING_INPUT, pending={"type": "clarify"}
     )
+    async with database.session() as session:
+        task = await session.get(Task, clarify_task)
+        assert task is not None
+        task.action = "approval_resume"
+        task.action_version = 1
     with pytest.raises(ConflictError) as clarify_mismatch:
-        await run_task(
-            str(clarify_task),
-            {"decision": "approved", "approver_id": 1},
-            settings=settings,
-        )
+        await run_task(str(clarify_task), settings=settings)
     assert clarify_mismatch.value.code == "TASK_NOT_RESUMABLE"
 
-    # 缺少待恢复中断（例如历史脏数据）同样拒绝，不能盲目恢复
+    # 历史脏数据：action=idle 但状态仍是 waiting_approval，不能按初始 run 重跑
     legacy_task = await _create_task(database, status=TaskStatus.WAITING_APPROVAL)
     with pytest.raises(ConflictError):
-        await run_task(
-            str(legacy_task),
-            {"decision": "approved", "approver_id": 1},
-            settings=settings,
+        await run_task(str(legacy_task), settings=settings)
+
+
+async def test_runner_rejects_stale_action_version(
+    database: Database, settings: Settings
+) -> None:
+    """消息携带落后的 action_version 时安全跳过，不改变任何状态。"""
+    task_id = await _create_task(
+        database, status=TaskStatus.WAITING_APPROVAL, pending={"type": "approval"}
+    )
+    async with database.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        task.action = "approval_resume"
+        task.action_version = 5
+    with pytest.raises(StaleAction) as excinfo:
+        await run_task(str(task_id), action_version=4, settings=settings)
+    assert excinfo.value.code == "TASK_ACTION_STALE"
+
+    async with database.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        assert task.status is TaskStatus.WAITING_APPROVAL
+        assert task.action == "approval_resume"
+        assert task.action_version == 5
+
+
+async def test_runner_requires_committed_decision(
+    database: Database, settings: Settings
+) -> None:
+    """审批仍 pending 时，新的唤醒信号也不能恢复（决定未落库）。"""
+    task_id = await _create_task(
+        database, status=TaskStatus.WAITING_APPROVAL, pending={"type": "approval"}
+    )
+    async with database.session() as session:
+        request = OpRequest(
+            request_no=f"REQ-GUARD-{uuid.uuid4().hex[:8]}",
+            task_id=task_id,
+            type=RequestType.RESOURCE,
+            project_id=PROJ_A,
+            applicant_id=BOB,
+            payload={"resource_type": "vm"},
+            payload_hash=uuid.uuid4().hex,
+            status=RequestStatus.PENDING_APPROVAL,
+            risk_level=2,
+            approval_required=True,
+            policy_report={},
         )
+        session.add(request)
+        await session.flush()
+        session.add(
+            Approval(
+                request_id=request.id,
+                task_id=task_id,
+                status=ApprovalStatus.PENDING,
+                required_role=UserRole.MAINTAINER,
+                expires_at=clock.now() + timedelta(hours=1),
+            )
+        )
+
+    async with database.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        task.action = "approval_resume"
+        task.action_version = 1
+        task.status = TaskStatus.QUEUED
+    with pytest.raises(ApprovalNotResolved) as excinfo:
+        await run_task(str(task_id), settings=settings)
+    assert excinfo.value.code == "APPROVAL_NOT_RESOLVED"
+    assert excinfo.value.details["reason"] == "APPROVAL_PENDING"
 
 
 @pytest.mark.parametrize("decision", ["deny", "", "unknown"])

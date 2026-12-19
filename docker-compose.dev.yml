@@ -1,0 +1,55 @@
+# OpsPilot 本地开发 overlay。
+#
+# 用法（必须与 docker-compose.yml 一起使用）：
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+#
+# 默认的 docker-compose.yml 不向宿主机发布任何端口，且强制正式 OIDC 认证；
+# 本 overlay 做两件事：
+#   1. 只把本地开发需要的端口发布到回环地址 127.0.0.1（禁止 0.0.0.0/公网）；
+#   2. 把应用服务切到开发态：APP_ENV=local + AUTH_MODE=dev_header。
+#      dev_header 仅 local/test 可用；默认 Compose 仍是 APP_ENV=docker + oidc_jwt。
+# 凭证仍然由 .env 提供（python scripts/generate_env.py 生成），这里不提供任何默认密码。
+
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
+
+  redis:
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-16379}:6379"
+
+  migrate:
+    environment:
+      APP_ENV: local
+      AUTH_MODE: dev_header
+
+  mcp-server:
+    environment:
+      APP_ENV: local
+      AUTH_MODE: dev_header
+    ports:
+      - "127.0.0.1:${MCP_PORT:-8001}:8001"
+
+  api:
+    environment:
+      APP_ENV: local
+      AUTH_MODE: dev_header
+      # 仅本地 API 进程开启模拟管理接口；其他服务与正式 Compose 保持关闭
+      DEMO_ADMIN_ENABLED: "true"
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+
+  worker:
+    environment:
+      APP_ENV: local
+      AUTH_MODE: dev_header
+
+  beat:
+    environment:
+      APP_ENV: local
+      AUTH_MODE: dev_header
+
+  milvus:
+    ports:
+      - "127.0.0.1:${MILVUS_PORT:-19530}:19530"

@@ -132,6 +132,8 @@ def test_worker_exception_marks_task_failed(
                     project_id=PROJ_A,
                     input_text="worker 失败回归",
                     status=TaskStatus.QUEUED,
+                    action="run",
+                    action_version=1,
                 )
                 session.add(task)
                 await session.flush()
@@ -167,7 +169,7 @@ async def test_resume_lock_conflict_keeps_task_resumable(
         raise ConflictError("任务正在执行中", code="TASK_LOCKED")
 
     monkeypatch.setattr(task_dispatch, "run_with_compatible_loop", _locked)
-    await task_dispatch.resume_inline(str(task_id), "approved", 1, "ok", settings)
+    await task_dispatch.resume_inline(str(task_id), 1, settings)
 
     status, code, finished, errors = await _state(settings, str(task_id))
     assert status is TaskStatus.WAITING_APPROVAL

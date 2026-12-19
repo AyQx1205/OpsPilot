@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
+from conftest import TEST_MCP_USER_TOKEN_SECRET
 from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 from sqlalchemy import select
@@ -29,6 +30,7 @@ from app.db.models.enums import (
 from app.db.models.workflow import Approval, OpRequest, Task
 from app.db.repositories.workflow import mark_request_status
 from app.db.session import Database
+from app.mcp.auth import mint_user_token
 from app.mcp.server import database as mcp_database
 from app.mcp.server.app import mcp
 from app.services import workflow_service as wf
@@ -59,6 +61,11 @@ class Caller:
         await self._stack.aclose()
 
     async def call(self, name: str, **arguments: Any) -> dict[str, Any]:
+        actor = arguments.get("actor")
+        if isinstance(actor, int) and "actor_token" not in arguments:
+            arguments["actor_token"] = mint_user_token(
+                actor, tool=name, secret=TEST_MCP_USER_TOKEN_SECRET
+            )
         assert self._session is not None
         payload = (await self._session.call_tool(name, arguments)).structuredContent
         assert isinstance(payload, dict), f"{name} 返回结构异常"
@@ -151,14 +158,13 @@ async def test_approve_and_expire_only_one_wins(
 
     async def decide() -> dict[str, Any]:
         async with database.session() as session:
-            return await wf.decide_task(
+            return await wf.record_approval_decision(
                 session,
-                task_id=task_id,
-                decision="approved",
+                approval_id=approval_id,
                 approver_id=ALICE,
+                decision="approved",
                 comment="同意",
                 now=now,
-                expected_approval_id=approval_id,
             )
 
     async def expire() -> list[dict[str, Any]]:
@@ -269,14 +275,13 @@ async def test_create_change_request_creates_pending_approval(
         assert approval.required_role is UserRole.MAINTAINER
         assert approval.expires_at > clock.now()
 
-        result = await wf.decide_task(
+        result = await wf.record_approval_decision(
             session,
-            task_id=task_id,
-            decision="approved",
+            approval_id=approval.id,
             approver_id=ALICE,
+            decision="approved",
             comment="同意",
             now=clock.now(),
-            expected_approval_id=approval.id,
         )
         await session.refresh(change)
         await session.refresh(approval)

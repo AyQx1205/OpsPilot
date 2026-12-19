@@ -9,9 +9,19 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 RequestTypeName = Literal["resource", "permission", "deploy"]
+
+# 资源 zone 的规范格式（不做 zone 主数据表）：stg-1 / stg-2 / prd-1 ...
+ZONE_PATTERN = r"^(?:stg|prd)-[0-9]{1,3}$"
 
 
 class ResourcePayload(BaseModel):
@@ -23,15 +33,45 @@ class ResourcePayload(BaseModel):
     disk_gb: int = Field(default=100, gt=0, le=10000)
     count: int = Field(default=1, ge=1, le=5)
     env: Literal["staging", "prod"] = "staging"
-    zone: str | None = None
+    zone: str | None = Field(
+        default=None, min_length=3, max_length=16, pattern=ZONE_PATTERN
+    )
+
+    @model_validator(mode="after")
+    def _zone_matches_env(self) -> ResourcePayload:
+        """zone 必须属于 env 对应的空间：staging→stg-、prod→prd-。"""
+        if self.zone is None:
+            return self
+        expected_prefix = "prd-" if self.env == "prod" else "stg-"
+        if not self.zone.startswith(expected_prefix):
+            raise ValueError(
+                f"env={self.env} 时 zone 必须以 {expected_prefix} 开头，实际为 {self.zone}"
+            )
+        return self
 
 
 class PermissionPayload(BaseModel):
+    """权限申请 payload。
+
+    `codes` 表示无序的权限码集合：授权、校验、去重都不依赖顺序，
+    因此在这里统一做 strip、去重、排序，保证相同权限集合得到相同指纹。
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     target_user: str = Field(min_length=1, max_length=64)
     codes: list[str] = Field(min_length=1)
     expires_at: datetime | None = None
+
+    @field_validator("codes")
+    @classmethod
+    def _normalize_codes(cls, value: list[str]) -> list[str]:
+        if any(not isinstance(code, str) for code in value):
+            raise ValueError("codes 必须是字符串")
+        normalized = {code.strip() for code in value if code.strip()}
+        if not normalized:
+            raise ValueError("codes 不能为空")
+        return sorted(normalized)
 
 
 class DeployPayload(BaseModel):

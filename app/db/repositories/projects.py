@@ -23,6 +23,7 @@ class ProjectRepository(BaseRepository):
         *,
         env: ProjectEnv | None = None,
         owner_id: int | None = None,
+        project_ids: Sequence[int] | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[Sequence[Project], int]:
@@ -31,6 +32,8 @@ class ProjectRepository(BaseRepository):
             stmt = stmt.where(Project.env == env)
         if owner_id is not None:
             stmt = stmt.where(Project.owner_id == owner_id)
+        if project_ids is not None:
+            stmt = stmt.where(Project.id.in_(list(project_ids)))
         return await fetch_page(self.session, stmt, limit=limit, offset=offset)
 
 

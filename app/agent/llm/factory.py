@@ -45,7 +45,7 @@ class FallbackLLM:
 def build_llm_client(settings: Settings) -> LLMClient:
     if settings.llm_mode is LLMMode.RULE:
         return RuleBasedLLM()
-    if not settings.openai_api_key:
+    if not settings.openai_api_key.get_secret_value():
         logger.warning(
             "llm.api_key_missing_fallback_to_rule",
             extra={"event": "llm", "error_code": "OPENAI_API_KEY_MISSING"},

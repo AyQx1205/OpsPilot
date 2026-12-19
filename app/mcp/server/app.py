@@ -60,7 +60,21 @@ def create_http_app(settings: Settings | None = None) -> Any:
     """构造带令牌校验的 ASGI 应用（FastMCP 的 streamable-http 应用 + 中间件）。"""
     resolved = settings or get_settings()
     app: Any = mcp.streamable_http_app()
-    app.add_middleware(ServiceTokenMiddleware, expected_token=resolved.mcp_service_token)
+
+    async def healthz(_request: Any) -> JSONResponse:
+        """存活探针：不访问数据库/Redis，也不泄露任何配置或令牌。"""
+        return JSONResponse(
+            {"status": "ok", "service": "opspilot-mcp"},
+            status_code=200,
+        )
+
+    # 必须注册在实际 ASGI 应用上，供 Compose healthcheck 使用；
+    # ServiceTokenMiddleware 对 /healthz 免认证，其余路径仍要求服务令牌。
+    app.add_route(HEALTH_PATH, healthz, methods=["GET"])
+    app.add_middleware(
+        ServiceTokenMiddleware,
+        expected_token=resolved.mcp_service_token.get_secret_value(),
+    )
     return app
 
 

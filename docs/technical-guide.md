@@ -84,14 +84,16 @@ app/
 | 模块 | 关键文件 | 职责 | 对外契约 |
 |---|---|---|---|
 | 接入层 | `app/api/v1/tasks.py`、`approvals.py`、`requests.py`、`catalog.py`、`admin.py` | 参数校验、身份、分页、状态查询、审批决策、缓存失效 | REST + 统一错误结构 |
-| 统一身份 | `app/api/deps.py` | `X-User-Id` → `Principal`，并校验用户存在且启用；管理员令牌 | FastAPI 依赖 |
+| 统一身份 | `app/api/deps.py`、`app/core/{security,oidc}.py` | 按 `AUTH_MODE` 解析身份：OIDC JWT 验签 + `external_subject` 映射，或 local/test 的 `X-User-Id`；管理员令牌独立 | FastAPI 依赖 |
+| 项目授权 | `app/services/authorization_service.py` | 成员关系、角色、对象归属、可见项目集合；SQL 侧收窄查询 | `AuthorizationService` |
 | Agent Runtime | `app/agent/graph.py`、`nodes/*`、`runner.py` | 12 节点状态机、条件边、中断恢复、状态落库 | `run_task` / `resume_*` |
 | LLM 适配 | `app/agent/llm/{base,rule_based,openai_compat,factory}.py` | 结构化输出；规则实现保证测试确定性，兼作线上降级 | `LLMClient.structured` |
 | 策略引擎 | `app/services/policy_engine.py` | 6 条确定性规则 + 风险分级 + fail-closed 聚合 | 纯函数 `evaluate()` |
 | 工作流服务 | `app/services/workflow_service.py` | 取证、建单、审批决策 CAS、执行台账、超时过期 | 供节点与 API 调用 |
 | 任务状态 | `app/services/task_service.py` | 把图结果映射到 `tasks`/`task_events` | `apply_graph_result` |
 | 调度 | `app/services/task_dispatch.py` | inline / celery 双模式、broker 故障 503、失败落库 | `enqueue_*` |
-| Redis 能力 | `app/services/{lock,cache,idempotency}_service.py` | 任务锁、只读缓存、提交幂等 | 上下文管理器/读写函数 |
+| 执行租约 | `app/services/lease_service.py` | advisory lock、租约抢占/续租、动作版本、clarify 一次性令牌 | 供 runner/worker/API 调用 |
+| Redis 能力 | `app/services/{lock,cache,idempotency}_service.py` | 只读缓存、提交幂等（任务互斥由 PostgreSQL advisory lock + 租约保证，Redis 故障不放行） | 上下文管理器/读写函数 |
 | MCP Server | `app/mcp/server/{guard,tools/*,app}.py` | 10 工具、双层鉴权、幂等审计、统一信封 | MCP 工具 |
 | MCP Client | `app/mcp/client/manager.py` | 会话复用、信封解析、传输重试 | `call_tool` 返回 data |
 | 仓储 | `app/db/repositories/*.py` | 单表/聚合查询、分页、每日单号、重复申请 | 数据访问 |
@@ -248,6 +250,8 @@ Worker: run_workflow
 
 关键约束：`executions.idempotency_key` 唯一、`approvals` 的"每申请单最多一条 pending"部分唯一索引、`tasks.id` 同时是 LangGraph 的 `thread_id`（UUID）。
 
+`audit_logs` 为 append-only 证据：模拟管理接口 `reset` 只删除流程表（`executions`、`approvals`、`op_requests`、`task_events`、`tasks`），不会删除审计；`seed`/`reset` 成功时在同一事务追加 `admin.seed.completed` / `admin.reset.completed`（SYSTEM，detail 仅计数）。
+
 ### 7.2 状态机
 
 ```
@@ -266,7 +270,9 @@ Worker: run_workflow
 ### 8.1 本地启动顺序
 
 ```powershell
-docker compose up -d postgres redis                       # 宿主端口 15432 / 16379
+# 先运行 python scripts/generate_env.py 生成带强凭证的 .env
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
+# dev overlay 只把 15432 / 16379 等端口发布到 127.0.0.1
 .\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe scripts\seed_demo.py
 .\.venv\Scripts\python.exe scripts\ingest_kb.py
@@ -282,39 +288,70 @@ docker compose up -d postgres redis                       # 宿主端口 15432 /
 ### 8.2 容器部署
 
 ```powershell
-docker compose up -d --build
-docker compose exec api python -m alembic upgrade head
-docker compose exec api python scripts/seed_demo.py
+docker compose up -d --build                              # 默认安全 Compose：不发布任何宿主机端口
 docker compose exec api python scripts/ingest_kb.py       # BM25/Milvus 索引与 worker 共享 appdata 卷
-docker compose --profile milvus up -d                     # 可选 standalone Milvus
+docker compose --profile milvus up -d                     # 可选 standalone Milvus（需 MINIO_ROOT_* 强凭证）
+```
+
+`migrate` 服务会在启动时自动执行 `alembic upgrade head`，无需再手工执行一次。默认部署**不执行 seed_demo**：生产主数据应由受控初始化/变更流程提供。`seed_demo.py` 在创建数据库连接前要求 `DEMO_ADMIN_ENABLED=true` 且 `APP_ENV=local|test`，`APP_ENV=docker` 会直接非零退出。
+
+本地开发需要从宿主机访问端口时使用 dev overlay：
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.dev.yml exec api python scripts/seed_demo.py  # 仅本地演示
 ```
 
 镜像内已包含 `alembic.ini`、`migrations/`、`scripts/`、`knowledge/`，因此上面的命令可直接在容器内执行；
 `.dockerignore` 排除了 `.venv`、`data/`、测试与缓存，避免构建上下文过大。
 
+### 8.2.1 健康检查、重启与恢复
+
+- **liveness**：API `/healthz` 只判断进程存活，不依赖外部组件；**readiness**：API `/readyz` 检查 PostgreSQL 与 Redis，Compose 的 api healthcheck 使用 `/readyz`。MCP `/healthz` 是公开存活探针，`/mcp` 业务路径仍要求 `MCP_SERVICE_TOKEN`。
+- **重启策略**：postgres、redis、mcp-server、api、worker、beat 为 `restart: unless-stopped`；migrate 为 `restart: "no"`（一次性）。API/Worker 分别配置 30s/60s `stop_grace_period`。
+- **Worker/Beat 探针**：两者没有可靠的 HTTP 探针，不再继承 Dockerfile 的 8000 端口 HEALTHCHECK，避免长期 unhealthy；运行状态由 `docker compose ps` 与日志观测。
+- **Beat schedule**：持久化到命名卷 `appdata` 的 `/app/data/celerybeat-schedule`，容器重建后不会丢失周期状态。
+- **Redis 降级**：Redis 不可用时缓存/幂等快路径与 Celery broker 降级，API 的数据库能力仍在；恢复后客户端自动重连，缓存按 TTL 回填。
+- **PostgreSQL 连接池**：`pool_pre_ping` 在取连接时探测，断线后自动重建；`/readyz` 会如实反映数据库不可用。
+- **Worker 崩溃**：Celery 重投消息；任务租约过期后恢复扫描重新入队，`lease_token` fencing 拒绝旧 Worker 写入，执行台账按槽位复用幂等键。
+- **备份**：当前尚无 PostgreSQL 备份/恢复脚本，下一步为 OPS-008；升级前应自行创建数据库快照。
+
 ### 8.3 关键环境变量
 
 | 变量 | 说明 | 默认/注意 |
 |---|---|---|
-| `DATABASE_URL` / `REDIS_URL` | 必填 | 必须是 `postgresql+asyncpg://` / `redis://` |
+| `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_USER` / `POSTGRES_DB` | PostgreSQL 组件配置 | 主入口；密码为 `POSTGRES_PASSWORD`（必填强值） |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_DB` / `REDIS_USERNAME` | Redis 组件配置 | 主入口；密码为 `REDIS_PASSWORD`（必填强值），缓存/锁/Celery 共用 |
+| `DATABASE_URL` / `REDIS_URL` | 兼容覆盖入口 | 显式给出时优先；密码必须自行 percent-encode 且通过强校验 |
+| `ADMIN_TOKEN` / `MCP_SERVICE_TOKEN` / `MCP_USER_TOKEN_SECRET` | 五类凭证中的三类 | 任何环境都必须为非默认强值（≥32 位、≥8 种不同字符，不含空白/控制字符） |
+| `DEMO_ADMIN_ENABLED` | 模拟管理接口开关 | 默认 `false`；仅 local/test 可开启，`APP_ENV=docker` 开启会启动失败；关闭时 `/admin/seed`、`/admin/reset` 不注册（404 且不出现在 OpenAPI） |
+| `POSTGRES_PASSWORD` / `REDIS_PASSWORD` | 五类凭证中的两类 | 原始密码可含 `@ : / ? # % + =` 等特殊字符，组件变量由程序自动编码；同样需满足 ≥32 位、≥8 种不同字符 |
+| `AUTH_MODE` | REST 认证模式 | **必填**：`oidc_jwt`（生产，忽略 `X-User-Id`）或 `dev_header`（仅 local/test） |
+| `OIDC_ISSUER` / `OIDC_AUDIENCE` / `OIDC_JWKS_URL` | OIDC 资源服务器参数 | `oidc_jwt` 时必填；docker 强制 HTTPS（HTTP 启动失败），local/test 可显式 HTTP；JWKS 只取该地址，`jku`/`x5u` 忽略 |
+| `OIDC_ALGORITHMS` | 非对称算法白名单 | 默认 RS/ES/PS；`none`、`HS*` 会被拒绝 |
+| `OIDC_JWKS_TTL_SECONDS` / `OIDC_JWKS_REFRESH_COOLDOWN_SECONDS` | JWKS 缓存与刷新冷却 | 默认 300 / 30；未知 kid 单次刷新，支持 key rotation |
 | `TASK_TRIGGER` | `inline` / `celery` | 默认 inline；compose 内为 celery |
 | `APPROVAL_SCAN_SECONDS` | beat 扫描间隔 | 默认 300，最小 30 |
 | `BUSINESS_TIMEZONE` | 变更窗口时区 | 默认 `Asia/Shanghai`（需要 `tzdata`） |
-| `MCP_SERVER_URL` / `MCP_SERVICE_TOKEN` | MCP 端点与令牌 | 两个进程必须一致 |
+| `MCP_SERVER_URL` / `MCP_SERVICE_TOKEN` | MCP 端点与令牌 | 两个进程必须一致；无默认值 |
 | `LANGFUSE_*` | 观测 | 留空即降级 |
 | `LLM_MODE` / `EMBEDDING_MODE` | `rule|openai` / `hash|openai` | 测试与评测固定 `rule`+`hash` |
 
 ### 8.4 运行注意事项
 
-1. **端口**：Postgres 15432、Redis 16379、API 8000、MCP 8001；本机若已占用需改 `.env`。
-2. **迁移**：`alembic upgrade head` 必须在新库/新容器上先执行；`alembic check` 可校验模型与迁移是否漂移。
-3. **索引**：`ingest_kb.py` 幂等，但 Milvus Lite 是**单进程文件锁**——API 与脚本同时跑时，脚本侧 RAG 会降级（日志 `rag.vector_store_unavailable`），不影响审批与执行。
-4. **重复演示**：资源会累计占用 `proj-a` 配额；配额耗尽后申请会被 `QUOTA_EXCEEDED` 拒绝，需要 `docker compose down -v` 重建。
-5. **变更窗口**：部署业务在工作日 10:00–18:00 之外、以及每月最后一个工作日会被拒绝，这是预期行为而非故障。
-6. **Windows 事件循环**：psycopg 异步要求 SelectorEventLoop。`app/__init__.py` 在导入时切策略；uvicorn 自建 Proactor 循环时由
+1. **端口**：默认 Compose 不发布任何宿主机端口；dev overlay 只把 Postgres 15432、Redis 16379、API 8000、MCP 8001、Milvus 19530 发布到 `127.0.0.1`；本机若已占用需改 `.env`（尤其 `POSTGRES_PORT` / `REDIS_PORT` / `API_PORT` / `MCP_PORT`）。`POSTGRES_PORT` / `REDIS_PORT` 同时供本地原生应用直连与 dev overlay 端口映射使用；**Compose 内部应用固定使用 `postgres:5432` / `redis:6379`**，不受这两个变量影响。
+2. **凭证迁移**：旧 `.env` 的弱默认值会被新校验拒绝；`pgdata` 已初始化卷不会跟随 `POSTGRES_PASSWORD` 变更，需在库内改密或备份后重建。详见 README「从旧环境迁移」。
+3. **迁移**：`alembic upgrade head` 必须在新库/新容器上先执行；`alembic check` 可校验模型与迁移是否漂移。
+4. **索引**：`ingest_kb.py` 幂等，但 Milvus Lite 是**单进程文件锁**——API 与脚本同时跑时，脚本侧 RAG 会降级（日志 `rag.vector_store_unavailable`），不影响审批与执行。
+5. **重复演示**：资源会累计占用 `proj-a` 配额；配额耗尽后申请会被 `QUOTA_EXCEEDED` 拒绝，需要备份后重建数据卷（此操作会清空数据，先确认备份）。
+5.1 **执行租约与状态机**：`TASK_LEASE_TTL_SECONDS`（默认 60）决定租约过期与心跳间隔（TTL/3）。只有 queued 且 action/version 匹配的任务可被认领，认领同事务置 running；租约过期后恢复扫描先放回 queued 再重投。结果写入必须携带匹配 `lease_token`，旧 Worker 会被拒绝。传输不确定的结果写入 `executions.status=unknown`（可按 `status=unknown` 查询），需人工核对，不会被改写成 failed。
+5.2 **失败与投递语义**：broker/投递失败不写 failed，保留 queued + action/version 由恢复扫描重投；已接受 action 的执行异常由持有租约的 runner fenced 收尾。终态收尾只把有成功 Execution 的申请置 succeeded，未尝试申请 cancelled，策略阻断 failed，pending 审批由系统置 cancelled。
+5.3 **checkpoint 读取失败**：读取异常不执行图、不判 failed，租约回 queued 由扫描重试；只有确实没有 checkpoint 的恢复动作才判 `CHECKPOINT_MISSING`。历史数据升级会自动修复 running→queued、waiting_input 的 clarify token。
+6. **变更窗口**：部署业务在工作日 10:00–18:00 之外、以及每月最后一个工作日会被拒绝，这是预期行为而非故障。
+7. **Windows 事件循环**：psycopg 异步要求 SelectorEventLoop。`app/__init__.py` 在导入时切策略；uvicorn 自建 Proactor 循环时由
    `app/core/compat.py::run_with_compatible_loop` 把工作流放到独立 Selector 循环执行。
-7. **Celery on Windows**：worker 必须 `--pool=solo`；Linux/Docker 可用 prefork（compose 用 `-c 2`）。
-8. **日志**：JSON 结构化日志，`request_id`/`task_id` 通过 contextvar 注入；MCP 与 worker 各自独立日志流。
+8. **Celery on Windows**：worker 必须 `--pool=solo`；Linux/Docker 可用 prefork（compose 用 `-c 2`）。
+9. **日志**：JSON 结构化日志，`request_id`/`task_id` 通过 contextvar 注入；MCP 与 worker 各自独立日志流。
 
 ---
 
@@ -361,15 +398,16 @@ docker compose --profile milvus up -d                     # 可选 standalone Mi
 
 ### 9.4 已知限制（如实记录）
 
-1. 身份为开发态 `X-User-Id` 头，生产需替换 JWT/OIDC。
+1. REST 认证已支持 OIDC JWT（`AUTH_MODE=oidc_jwt`）；`dev_header` 仅为 local/test 的开发态方案。JWT 主体需预先在 `users.external_subject` 绑定，不自动建用户。
 2. 真实 LLM（OpenAI 兼容）与 Langfuse 云端未联调（无 key），仅验证规则实现与降级路径。
 3. Milvus Lite 单进程文件锁；多进程同时检索会降级为 BM25。
 4. 审批是"整单"粒度，不支持部分通过、转交、加签。
 5. 重复申请窗口内（24h）同内容直接拒绝，未提供"撤销后立即重提"的例外。
 6. 部分成功后整单重试会被 `assert_executable` 拦住（fail-closed 取舍），需重新提交需求。
-7. Compose 全栈尚未在干净机器 `up` 验证；`--profile milvus` 首次启动较慢。
+7. Compose 全栈由 CI 的隔离项目/临时卷冒烟验证；本地开发机若无 Docker daemon 需自备隔离环境。`--profile milvus` 首次启动较慢。
 8. 未实现 `/tasks/{id}/events`、`/tasks/{id}/cancel`、`/audit-logs` 查询接口（审计已写入）。
-9. 覆盖率未接入 CI 门槛。
+9. 覆盖率未接入 CI 门槛（只有 Ruff/Mypy/单元/集成/Compose 静态与冒烟门禁）。
+10. 尚无 PostgreSQL 备份/恢复脚本，计划由 OPS-008 补齐；升级前需自行做数据库快照。
 
 ---
 
@@ -385,6 +423,7 @@ docker compose --profile milvus up -d                     # 可选 standalone Mi
 # 数据与检索
 .\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe -m alembic check
+# 演示种子：仅 DEMO_ADMIN_ENABLED=true + APP_ENV=local|test；docker 会非零退出
 .\.venv\Scripts\python.exe scripts\seed_demo.py
 .\.venv\Scripts\python.exe scripts\ingest_kb.py
 .\.venv\Scripts\python.exe scripts\eval_retrieval.py

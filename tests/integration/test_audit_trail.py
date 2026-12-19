@@ -7,6 +7,7 @@ from contextlib import AsyncExitStack
 from typing import Any
 
 import pytest
+from conftest import TEST_MCP_USER_TOKEN_SECRET
 from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 from sqlalchemy import select
@@ -16,6 +17,7 @@ from app.db.models.audit import AuditLog
 from app.db.models.enums import TaskStatus
 from app.db.models.workflow import Approval, Task
 from app.db.session import Database
+from app.mcp.auth import mint_user_token
 from app.mcp.server import database as mcp_database
 from app.mcp.server.app import mcp
 from app.services import workflow_service as wf
@@ -44,6 +46,11 @@ class Caller:
         await self._stack.aclose()
 
     async def call(self, name: str, **arguments: Any) -> dict[str, Any]:
+        actor = arguments.get("actor")
+        if isinstance(actor, int) and "actor_token" not in arguments:
+            arguments["actor_token"] = mint_user_token(
+                actor, tool=name, secret=TEST_MCP_USER_TOKEN_SECRET
+            )
         assert self._session is not None
         payload = (await self._session.call_tool(name, arguments)).structuredContent
         assert isinstance(payload, dict), f"{name} 返回结构异常"
@@ -72,7 +79,9 @@ async def _create_task(database: Database, project_id: int = PROJ_A) -> uuid.UUI
                 user_id=BOB,
                 project_id=project_id,
                 input_text="审计回归",
-                status=TaskStatus.QUEUED,
+                status=TaskStatus.WAITING_APPROVAL,
+                pending={"type": "approval"},
+                action="idle",
             )
         )
     return task_id
@@ -110,14 +119,13 @@ async def test_change_and_deploy_audits_carry_task_id(database: Database) -> Non
             select(Approval).where(Approval.request_id == change_id)
         )
         assert approval is not None
-        await wf.decide_task(
+        await wf.record_approval_decision(
             session,
-            task_id=task_id,
-            decision="approved",
+            approval_id=approval.id,
             approver_id=ALICE,
+            decision="approved",
             comment="同意",
             now=clock.now(),
-            expected_approval_id=approval.id,
         )
 
     async with Caller() as caller:

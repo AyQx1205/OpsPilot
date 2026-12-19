@@ -18,8 +18,10 @@ from app.core import clock
 from app.core.clock import FrozenClock
 from app.db.models.enums import TaskStatus
 from app.db.models.workflow import Task
+from app.db.repositories.workflow import ApprovalRepository
 from app.db.session import Database
 from app.mcp.server import database as mcp_database
+from app.services import workflow_service as wf
 from app.services.seed_service import seed_all
 
 pytestmark = pytest.mark.integration
@@ -47,6 +49,26 @@ async def create_task(settings: Any) -> str:
         await database.dispose()
 
 
+async def decide(settings: Any, task_id: str, *, approver_id: int) -> None:
+    database = Database(settings)
+    try:
+        async with database.session() as session:
+            approvals = list(
+                await ApprovalRepository(session).list_by_task(uuid.UUID(task_id))
+            )
+            assert approvals
+            await wf.record_approval_decision(
+                session,
+                approval_id=approvals[0].id,
+                approver_id=approver_id,
+                decision="approved",
+                comment="同意",
+                now=wf.business_now(settings),
+            )
+    finally:
+        await database.dispose()
+
+
 async def test_resume_after_new_graph_instance(
     settings: Any, clean_db: None, mcp_caller: Any
 ) -> None:
@@ -66,10 +88,10 @@ async def test_resume_after_new_graph_instance(
             assert interrupt["type"] == "approval"
             assert first["intent"] == "resource_request"
 
-            # 第二次调用会重新 build_graph + 新建 checkpointer，相当于进程重启
+            # 决定先落库，再发固定唤醒信号；第二次调用会重建图与 checkpointer，相当于进程重启
+            await decide(settings, task_id, approver_id=ALICE)
             second = await run_task(
                 task_id,
-                {"decision": "approved", "approver_id": ALICE, "comment": "同意"},
                 settings=settings,
                 tool_client=caller,
             )

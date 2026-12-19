@@ -13,10 +13,12 @@ from typing import Any
 
 import asyncpg
 import pytest
+from conftest import TEST_MCP_USER_TOKEN_SECRET
 from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from app.db.session import Database
+from app.mcp.auth import mint_user_token
 from app.mcp.server import database as mcp_database
 from app.mcp.server.app import mcp
 from app.services.seed_service import seed_all
@@ -46,6 +48,11 @@ class Caller:
         await self._stack.aclose()
 
     async def call(self, name: str, **arguments: Any) -> dict[str, Any]:
+        actor = arguments.get("actor")
+        if isinstance(actor, int) and "actor_token" not in arguments:
+            arguments["actor_token"] = mint_user_token(
+                actor, tool=name, secret=TEST_MCP_USER_TOKEN_SECRET
+            )
         assert self._session is not None
         result = await self._session.call_tool(name, arguments)
         payload = result.structuredContent
@@ -588,6 +595,7 @@ async def test_trigger_deploy_requires_approved_change(mcp_env: Any, db_dsn: str
             service_name="order-service",
             env="prod",
             version="v1.4.0",
+            rollback_version="v1.4.1",
             change_id=change_id,
             idempotency_key="deploy-approved-key-1",
         )
@@ -601,11 +609,13 @@ async def test_trigger_deploy_requires_approved_change(mcp_env: Any, db_dsn: str
             service_name="order-service",
             env="prod",
             version="v1.4.0",
+            rollback_version="v1.4.1",
             change_id=change_id,
             idempotency_key="deploy-approved-key-2",
         )
     assert deployed["ok"] is True, deployed
     assert deployed["data"]["accepted_version"] == "v1.4.0"
+    assert deployed["data"]["accepted_rollback_version"] == "v1.4.1"
     assert deployed["data"]["previous_version"] == "v1.4.1"
     assert deployed["data"]["status"] == "success"
     assert current["data"]["items"][0]["current_version"] == "v1.4.0"

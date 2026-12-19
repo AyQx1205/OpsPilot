@@ -42,6 +42,7 @@ class Task(TimestampMixin, Base):
     __table_args__ = (
         Index("ix_tasks_status_created", "status", "created_at"),
         Index("ix_tasks_user_created", "user_id", "created_at"),
+        Index("ix_tasks_lease_expires", "lease_expires_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -66,6 +67,21 @@ class Task(TimestampMixin, Base):
     error_code: Mapped[str | None] = mapped_column(String(64))
     error_message: Mapped[str | None] = mapped_column(Text)
     celery_task_id: Mapped[str | None] = mapped_column(String(64))
+    # ------------------------------ 执行租约与持久 action ------------------------------
+    # 图执行全程持有 task 级租约；写入结果必须携带匹配的 lease_token（fencing）
+    lease_owner: Mapped[str | None] = mapped_column(String(64))
+    lease_token: Mapped[str | None] = mapped_column(String(64))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 消息只携带 task_id + action_version；action 持久化决定本次要执行什么
+    action: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="idle", server_default=text("'idle'")
+    )
+    action_version: Mapped[int] = mapped_column(
+        nullable=False, default=0, server_default=text("0")
+    )
+    # clarify 中断的一次性 resume token 与已接受的补充参数
+    clarify_token: Mapped[str | None] = mapped_column(String(64))
+    clarify_input: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -100,6 +116,15 @@ class OpRequest(BigIntPrimaryKeyMixin, TimestampMixin, Base):
             "ix_requests_duplicate_check", "project_id", "type", "payload_hash", "created_at"
         ),
         Index("ix_requests_applicant", "applicant_id", "created_at"),
+        # 业务唯一键：同一任务、同一类型、同一规范化 payload 只允许一条申请；
+        # 与状态无关，重新发起相同操作必须创建新任务。
+        Index(
+            "uq_op_request_task_type_payload",
+            "task_id",
+            "type",
+            "payload_hash",
+            unique=True,
+        ),
     )
 
     request_no: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
@@ -185,6 +210,8 @@ class Execution(BigIntPrimaryKeyMixin, Base):
     request_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     response_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     attempt: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=1)
+    # 该执行记录归属的租约 token，用于旧 Worker 提交隔离
+    lease_token: Mapped[str | None] = mapped_column(String(64))
     error_code: Mapped[str | None] = mapped_column(String(64))
     error_message: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime] = mapped_column(

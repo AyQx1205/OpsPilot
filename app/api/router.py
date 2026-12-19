@@ -15,7 +15,9 @@ def build_api_router(settings: Settings) -> APIRouter:
     # 业务接口统一前缀
     router.include_router(health.meta_router, prefix=settings.api_prefix)
     router.include_router(catalog.router, prefix=settings.api_prefix)
-    router.include_router(admin.router, prefix=settings.api_prefix)
+    # 模拟管理接口默认关闭：关闭时完全不注册，请求 404 且不进入 OpenAPI
+    if settings.demo_admin_enabled:
+        router.include_router(admin.router, prefix=settings.api_prefix)
     router.include_router(tasks.router, prefix=settings.api_prefix)
     router.include_router(requests.router, prefix=settings.api_prefix)
     router.include_router(approvals.router, prefix=settings.api_prefix)

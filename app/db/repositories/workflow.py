@@ -12,7 +12,13 @@ from typing import Any
 
 from sqlalchemy import func, select, update
 
-from app.db.models.enums import ApprovalStatus, RequestStatus, RequestType
+from app.db.models.enums import (
+    ApprovalStatus,
+    ExecutionStatus,
+    RequestStatus,
+    RequestType,
+)
+from app.db.models.projects import ProjectMember
 from app.db.models.workflow import Approval, Execution, OpRequest, Task, TaskEvent
 from app.db.repositories.base import BaseRepository, fetch_page
 
@@ -24,6 +30,12 @@ class TaskRepository(BaseRepository):
     async def get_by_client_request_id(self, client_request_id: str) -> Task | None:
         return await self.session.scalar(
             select(Task).where(Task.client_request_id == client_request_id)
+        )
+
+    async def get_owned(self, task_id: uuid.UUID, user_id: int) -> Task | None:
+        """按 owner 直接取任务；不存在与无权同一次查询返回 None。"""
+        return await self.session.scalar(
+            select(Task).where(Task.id == task_id, Task.user_id == user_id)
         )
 
     async def next_event_seq(self, task_id: uuid.UUID) -> int:
@@ -100,6 +112,18 @@ class OpRequestRepository(BaseRepository):
             .limit(1)
         )
 
+    async def lock_business_key(
+        self, *, task_id: uuid.UUID, request_type: RequestType, payload_hash: str
+    ) -> None:
+        """同一业务键的并发建单串行化；唯一索引仍是最终防线。
+
+        锁只覆盖当前事务，不同 payload 不互相阻塞。
+        """
+        key = f"op_request:{task_id}:{request_type.value}:{payload_hash}"
+        await self.session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtext(key)))
+        )
+
     async def find_active_duplicate(
         self,
         *,
@@ -130,6 +154,20 @@ class OpRequestRepository(BaseRepository):
         if exclude_task_id is not None:
             stmt = stmt.where(OpRequest.task_id != exclude_task_id)
         return await self.session.scalar(stmt)
+
+    async def get_visible_to(self, request_id: int, user_id: int) -> OpRequest | None:
+        """按项目成员关系在 SQL 侧取申请单：非成员与不存在统一返回 None。"""
+        member = (
+            select(ProjectMember.id)
+            .where(
+                ProjectMember.project_id == OpRequest.project_id,
+                ProjectMember.user_id == user_id,
+            )
+            .exists()
+        )
+        return await self.session.scalar(
+            select(OpRequest).where(OpRequest.id == request_id, member)
+        )
 
 
 class ApprovalRepository(BaseRepository):
@@ -178,6 +216,22 @@ class ApprovalRepository(BaseRepository):
             )
         )
 
+    async def get_visible_to(self, approval_id: int, user_id: int) -> Approval | None:
+        """按审批单所属申请的项目成员关系取值；非成员与不存在统一返回 None。"""
+        member = (
+            select(ProjectMember.id)
+            .where(
+                ProjectMember.project_id == OpRequest.project_id,
+                ProjectMember.user_id == user_id,
+            )
+            .exists()
+        )
+        return await self.session.scalar(
+            select(Approval)
+            .join(OpRequest, OpRequest.id == Approval.request_id)
+            .where(Approval.id == approval_id, member)
+        )
+
     async def list_pending_expired(
         self, now: datetime, *, limit: int = 100, for_update: bool = False
     ) -> Sequence[Approval]:
@@ -194,16 +248,41 @@ class ApprovalRepository(BaseRepository):
 
 
 class ExecutionRepository(BaseRepository):
+    async def get_by_slot(
+        self, *, task_id: uuid.UUID, request_id: int | None, step_no: int, tool: str
+    ) -> Execution | None:
+        """按执行槽位查找旧台账，用于升级后复用既有 idempotency_key。"""
+        return await self.session.scalar(
+            select(Execution)
+            .where(
+                Execution.task_id == task_id,
+                Execution.request_id == request_id,
+                Execution.step_no == step_no,
+                Execution.tool_name == tool,
+            )
+            .order_by(Execution.id)
+            .limit(1)
+        )
+
     async def get_by_key(self, key: str) -> Execution | None:
         return await self.session.scalar(
             select(Execution).where(Execution.idempotency_key == key)
         )
 
-    async def list_by_task(self, task_id: uuid.UUID) -> Sequence[Execution]:
+    async def list_by_task(
+        self, task_id: uuid.UUID, *, status: ExecutionStatus | None = None
+    ) -> Sequence[Execution]:
+        conditions = [Execution.task_id == task_id]
+        if status is not None:
+            conditions.append(Execution.status == status)
         rows = await self.session.scalars(
-            select(Execution).where(Execution.task_id == task_id).order_by(Execution.step_no)
+            select(Execution).where(*conditions).order_by(Execution.step_no)
         )
         return rows.all()
+
+    async def list_unknown(self, task_id: uuid.UUID) -> Sequence[Execution]:
+        """结果不确定的执行记录：供人工核对/对账，不自动重试。"""
+        return await self.list_by_task(task_id, status=ExecutionStatus.UNKNOWN)
 
     async def lock_key(self, key: str) -> None:
         """事务级咨询锁：同一幂等键的并发执行串行化。"""

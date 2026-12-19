@@ -8,6 +8,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import clock
@@ -25,6 +26,7 @@ from app.db.models.enums import (
 from app.db.models.workflow import Approval, OpRequest, Task
 from app.db.repositories.deployments import DeploymentRepository
 from app.db.repositories.projects import ProjectRepository
+from app.db.repositories.workflow import OpRequestRepository
 from app.mcp.schemas import (
     CreateChangeRequestInput,
     EnvName,
@@ -34,6 +36,7 @@ from app.mcp.schemas import (
 from app.mcp.server.guard import (
     ToolContext,
     ToolFailure,
+    ensure_request_payload_matches,
     execute,
     mark_request_executed,
     member_project_ids,
@@ -41,7 +44,7 @@ from app.mcp.server.guard import (
     require_capability,
     require_member,
 )
-from app.schemas.request_payload import DeployPayload
+from app.schemas.request_payload import DeployPayload, validate_payload
 
 PROD_RISK = 3
 STAGING_RISK = 2
@@ -95,6 +98,21 @@ async def _next_change_no(session: AsyncSession, now: datetime) -> str:
     return new_request_no(now, max_seq + 1, prefix="CHG")
 
 
+def _change_result(
+    change: OpRequest, *, task: Task, deduplicated: bool
+) -> dict[str, Any]:
+    """统一的变更单返回结构；重复请求返回已有记录与真实状态。"""
+    return {
+        "change_id": change.id,
+        "request_no": change.request_no,
+        "status": change.status.value if deduplicated else "registered",
+        "risk_hint": change.risk_level,
+        "task_id": str(change.task_id),
+        "task_status": task.status.value,
+        "deduplicated": deduplicated,
+    }
+
+
 async def _create_change_request(
     params: CreateChangeRequestInput, ctx: ToolContext
 ) -> dict[str, Any]:
@@ -110,6 +128,40 @@ async def _create_change_request(
             f"项目 {project.code} 的环境是 {project.env.value}，与请求的 {params.env} 不一致",
             details={"project_env": project.env.value, "requested_env": params.env},
         )
+
+    try:
+        task_uuid = uuid.UUID(params.task_id)
+    except ValueError as exc:
+        raise ToolFailure("INVALID_ARGUMENT", f"task_id 不是合法 UUID：{params.task_id}") from exc
+    task = await ctx.session.get(Task, task_uuid)
+    if task is None:
+        raise ToolFailure("NOT_FOUND", f"任务 {params.task_id} 不存在")
+    if task.user_id != ctx.actor_id:
+        raise ToolFailure("PERMISSION_DENIED", "只能为自己名下的任务登记变更单")
+    if task.project_id != params.project_id:
+        raise ToolFailure(
+            "PERMISSION_DENIED",
+            "任务与变更单的项目不一致，拒绝登记",
+            details={"task_project_id": task.project_id, "project_id": params.project_id},
+        )
+
+    # 业务内容先归一化再哈希：只有影响实际部署的字段参与指纹，
+    # reason 属于非业务元数据，不参与去重判断
+    payload = DeployPayload(
+        service_name=params.service_name,
+        env=params.env,
+        version=params.version,
+        rollback_version=params.rollback_version,
+    ).model_dump(mode="json")
+    fingerprint = payload_hash(payload)
+    repository = OpRequestRepository(ctx.session)
+    existing = await repository.find_same(
+        task_id=task_uuid,
+        request_type=RequestType.DEPLOY,
+        payload_hash=fingerprint,
+    )
+    if existing is not None:
+        return _change_result(existing, task=task, deduplicated=True)
 
     deployment = await DeploymentRepository(ctx.session).get(
         params.project_id, params.service_name, ProjectEnv(params.env)
@@ -128,28 +180,6 @@ async def _create_change_request(
     if params.env == ProjectEnv.PROD.value and not params.rollback_version:
         raise ToolFailure("ROLLBACK_REQUIRED", "生产变更必须提供回滚版本")
 
-    try:
-        task_uuid = uuid.UUID(params.task_id)
-    except ValueError as exc:
-        raise ToolFailure("INVALID_ARGUMENT", f"task_id 不是合法 UUID：{params.task_id}") from exc
-    task = await ctx.session.get(Task, task_uuid)
-    if task is None:
-        raise ToolFailure("NOT_FOUND", f"任务 {params.task_id} 不存在")
-    if task.user_id != ctx.actor_id:
-        raise ToolFailure("PERMISSION_DENIED", "只能为自己名下的任务登记变更单")
-    if task.project_id != params.project_id:
-        raise ToolFailure(
-            "PERMISSION_DENIED",
-            "任务与变更单的项目不一致，拒绝登记",
-            details={"task_project_id": task.project_id, "project_id": params.project_id},
-        )
-
-    payload = DeployPayload(
-        service_name=params.service_name,
-        env=params.env,
-        version=params.version,
-        rollback_version=params.rollback_version,
-    ).model_dump(mode="json")
     risk = PROD_RISK if params.env == ProjectEnv.PROD.value else STAGING_RISK
     now = clock.now()
     request_no = await _next_change_no(ctx.session, now)
@@ -160,7 +190,7 @@ async def _create_change_request(
         project_id=params.project_id,
         applicant_id=ctx.actor_id,
         payload=payload,
-        payload_hash=payload_hash(payload),
+        payload_hash=fingerprint,
         status=RequestStatus.PENDING_APPROVAL,
         risk_level=risk,
         approval_required=True,
@@ -172,8 +202,20 @@ async def _create_change_request(
         },
         version=0,
     )
-    ctx.session.add(change)
-    await ctx.session.flush()
+    try:
+        # SAVEPOINT + 唯一索引：并发同 payload 只有一个事务能插入成功
+        async with ctx.session.begin_nested():
+            ctx.session.add(change)
+            await ctx.session.flush()
+    except IntegrityError:
+        existing = await repository.find_same(
+            task_id=task_uuid,
+            request_type=RequestType.DEPLOY,
+            payload_hash=fingerprint,
+        )
+        if existing is None:
+            raise
+        return _change_result(existing, task=task, deduplicated=True)
 
     # 变更单必须同步生成待审批单，否则任务会永久停在 pending_approval
     settings = get_settings()
@@ -189,14 +231,7 @@ async def _create_change_request(
         )
     )
     await ctx.session.flush()
-
-    return {
-        "change_id": change.id,
-        "request_no": change.request_no,
-        "status": "registered",
-        "risk_hint": risk,
-        "task_status": task.status.value,
-    }
+    return _change_result(change, task=task, deduplicated=False)
 
 
 async def _trigger_deploy(params: TriggerDeployInput, ctx: ToolContext) -> dict[str, Any]:
@@ -215,23 +250,24 @@ async def _trigger_deploy(params: TriggerDeployInput, ctx: ToolContext) -> dict[
         not_approved_code="CHANGE_NOT_APPROVED",
     )
 
-    # 部署入参必须与已审批的变更单完全一致，防止"审批 A、执行 B"
-    payload = change.payload or {}
-    mismatched = {
-        field: {"approved": payload.get(field), "requested": value}
-        for field, value in (
-            ("service_name", params.service_name),
-            ("env", params.env),
-            ("version", params.version),
-        )
-        if payload.get(field) != value
-    }
-    if mismatched:
-        raise ToolFailure(
-            "CHANGE_PAYLOAD_MISMATCH",
-            f"变更单 {change.request_no} 的申请内容与本次部署入参不一致，拒绝执行",
-            details={"change_id": change.id, "mismatched": mismatched},
-        )
+    # 部署入参必须与已审批变更单的完整 payload 一致（含 rollback_version），
+    # 防止"审批 A、执行 B"或遗漏生产回滚版本
+    approved = validate_payload("deploy", change.payload)
+    requested = validate_payload(
+        "deploy",
+        {
+            "service_name": params.service_name,
+            "env": params.env,
+            "version": params.version,
+            "rollback_version": params.rollback_version,
+        },
+    )
+    ensure_request_payload_matches(
+        change,
+        requested,
+        approved=approved,
+        error_code="CHANGE_PAYLOAD_MISMATCH",
+    )
 
     # 同一服务的部署记录也要加锁，避免不同变更单并发覆盖 current_version
     deployment = await ctx.session.scalar(
@@ -267,6 +303,7 @@ async def _trigger_deploy(params: TriggerDeployInput, ctx: ToolContext) -> dict[
         "change_id": change.id,
         "status": DeploymentStatus.SUCCESS.value,
         "accepted_version": params.version,
+        "accepted_rollback_version": params.rollback_version,
         "previous_version": previous_version,
     }
 
@@ -278,6 +315,7 @@ def register(server: FastMCP) -> None:
     )
     async def query_deployment(
         actor: int,
+        actor_token: str,
         project_id: int | None = None,
         service_name: str | None = None,
         env: EnvName | None = None,
@@ -287,6 +325,7 @@ def register(server: FastMCP) -> None:
             QueryDeploymentInput,
             {
                 "actor": actor,
+                "actor_token": actor_token,
                 "project_id": project_id,
                 "service_name": service_name,
                 "env": env,
@@ -302,6 +341,7 @@ def register(server: FastMCP) -> None:
     )
     async def create_change_request(
         actor: int,
+        actor_token: str,
         task_id: str,
         project_id: int,
         service_name: str,
@@ -316,6 +356,7 @@ def register(server: FastMCP) -> None:
             CreateChangeRequestInput,
             {
                 "actor": actor,
+                "actor_token": actor_token,
                 "task_id": task_id,
                 "project_id": project_id,
                 "service_name": service_name,
@@ -336,22 +377,26 @@ def register(server: FastMCP) -> None:
     )
     async def trigger_deploy(
         actor: int,
+        actor_token: str,
         project_id: int,
         service_name: str,
         env: EnvName,
         version: str,
         change_id: int,
         idempotency_key: str,
+        rollback_version: str | None = None,
     ) -> dict[str, Any]:
         return await execute(
             "trigger_deploy",
             TriggerDeployInput,
             {
                 "actor": actor,
+                "actor_token": actor_token,
                 "project_id": project_id,
                 "service_name": service_name,
                 "env": env,
                 "version": version,
+                "rollback_version": rollback_version,
                 "change_id": change_id,
                 "idempotency_key": idempotency_key,
             },

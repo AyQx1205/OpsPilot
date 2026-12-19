@@ -18,3 +18,5 @@ class User(BigIntPrimaryKeyMixin, TimestampMixin, Base):
     email: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     department: Mapped[str | None] = mapped_column(String(64))
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    # OIDC JWT 的 sub 映射；可空（开发态用户不需要），非空时全局唯一
+    external_subject: Mapped[str | None] = mapped_column(String(255), unique=True)

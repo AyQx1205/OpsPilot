@@ -8,13 +8,12 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_session, pagination, require_user
-from app.core.errors import ForbiddenError, NotFoundError
 from app.db.models.enums import RequestStatus
 from app.db.models.users import User
 from app.db.repositories.workflow import OpRequestRepository
-from app.mcp.server.guard import member_project_ids
 from app.schemas.common import Page, PageParams
 from app.schemas.workflow import OpRequestRead
+from app.services.authorization_service import AuthorizationService
 
 router = APIRouter(tags=["request"], dependencies=[Depends(require_user)])
 
@@ -32,11 +31,13 @@ async def list_requests(
     project_id: Annotated[int | None, Query(ge=1)] = None,
     mine: Annotated[bool, Query(description="只看自己提交的申请")] = False,
 ) -> Page[OpRequestRead]:
-    project_ids = await member_project_ids(session, user.id)
+    authorization = AuthorizationService(session)
+    project_ids = await authorization.visible_project_ids(user.id)
     if not project_ids:
         return Page(items=[], total=0, limit=page.limit, offset=page.offset)
-    if project_id is not None and project_id not in project_ids:
-        raise ForbiddenError("只能查询自己参与的项目", code="PROJECT_FORBIDDEN")
+    if project_id is not None:
+        # 显式 project_id 不得扩大可见范围
+        await authorization.require_visible_project(user.id, project_id)
 
     rows, total = await OpRequestRepository(session).list(
         status=request_status,
@@ -56,10 +57,5 @@ async def list_requests(
 
 @router.get("/requests/{request_id}", response_model=OpRequestRead, summary="申请详情")
 async def get_request(request_id: int, session: SessionDep, user: UserDep) -> OpRequestRead:
-    request = await OpRequestRepository(session).get(request_id)
-    if request is None:
-        raise NotFoundError(f"申请单 {request_id} 不存在")
-    project_ids = await member_project_ids(session, user.id)
-    if request.project_id not in project_ids:
-        raise NotFoundError(f"申请单 {request_id} 不存在")
+    request = await AuthorizationService(session).require_request_member(user.id, request_id)
     return OpRequestRead.model_validate(request)

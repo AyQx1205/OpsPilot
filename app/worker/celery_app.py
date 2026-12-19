@@ -22,8 +22,9 @@ def build_celery_app(settings: Settings | None = None) -> Celery:
     resolved = settings or get_settings()
     app = Celery(
         "opspilot",
-        broker=resolved.redis_url,
-        backend=resolved.redis_url,
+        # broker 与 result backend 使用与缓存/锁/幂等键同一个 Redis 实例与认证密码
+        broker=resolved.redis_connection_url,
+        backend=resolved.redis_connection_url,
         # worker 启动时导入任务模块，否则任务不会被注册
         include=["app.worker.tasks"],
     )
@@ -45,7 +46,12 @@ def build_celery_app(settings: Settings | None = None) -> Celery:
         "expire-approvals": {
             "task": "app.worker.tasks.expire_approvals",
             "schedule": schedule(run_every=resolved.approval_scan_seconds),
-        }
+        },
+        # 轻量恢复扫描：queued 未投递成功 / running 租约过期
+        "recover-stale-tasks": {
+            "task": "app.worker.tasks.recover_stale_tasks",
+            "schedule": schedule(run_every=60),
+        },
     }
     return app
 

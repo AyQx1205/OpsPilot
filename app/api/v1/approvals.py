@@ -1,14 +1,16 @@
 """审批接口：查询审批记录、审批通过/拒绝。
 
 并发与幂等：
-1. 接口层先读取审批单做权限/过期预检，权威行锁在 `workflow_service.decide_task`
-   （按任务整单 `FOR UPDATE`，避免并发决策死锁或互相覆盖）；
+1. 授权与状态迁移全部在领域命令 `workflow_service.record_approval_decision` 中完成
+   （按任务整单 `FOR UPDATE`，避免并发决策死锁或互相覆盖）；接口只负责身份解析，
+   不再单独持有审批授权规则；
 2. 只有 `pending` 才能被决策，重复处理返回 **409**；
-3. 决策写入后由 `BackgroundTasks` 恢复工作流（阶段七换成 Celery）。
+3. 决策落库后只投递"请恢复"的固定信号，审批内容不经过队列。
 """
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Annotated
 
@@ -17,17 +19,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_app_settings, get_session, pagination, require_user
 from app.core.config import Settings
-from app.core.errors import (
-    ConflictError,
-    ForbiddenError,
-    NotFoundError,
-    ServiceUnavailableError,
-)
+from app.core.errors import ServiceUnavailableError
 from app.db.models.enums import ApprovalStatus
 from app.db.models.users import User
-from app.db.repositories.projects import MemberRepository
-from app.db.repositories.workflow import ApprovalRepository, OpRequestRepository
-from app.mcp.server.guard import ROLE_RANK, member_project_ids
+from app.db.repositories.workflow import ApprovalRepository
 from app.schemas.common import Page, PageParams
 from app.schemas.workflow import (
     ApprovalDecisionRequest,
@@ -35,7 +30,10 @@ from app.schemas.workflow import (
     ApprovalRead,
 )
 from app.services import workflow_service as wf
-from app.services.task_dispatch import enqueue_resume, mark_task_failed
+from app.services.authorization_service import AuthorizationService
+from app.services.task_dispatch import enqueue_resume
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["approval"], dependencies=[Depends(require_user)])
 
@@ -54,7 +52,7 @@ async def list_approvals(
     approval_status: StatusQuery = None,
     task_id: Annotated[uuid.UUID | None, Query()] = None,
 ) -> Page[ApprovalRead]:
-    project_ids = await member_project_ids(session, user.id)
+    project_ids = await AuthorizationService(session).visible_project_ids(user.id)
     if not project_ids:
         return Page(items=[], total=0, limit=page.limit, offset=page.offset)
     rows, total = await ApprovalRepository(session).list(
@@ -76,12 +74,9 @@ async def list_approvals(
 async def get_approval(
     approval_id: int, session: SessionDep, user: UserDep
 ) -> ApprovalRead:
-    approval = await ApprovalRepository(session).get(approval_id)
-    if approval is None:
-        raise NotFoundError(f"审批单 {approval_id} 不存在")
-    request = await OpRequestRepository(session).get(approval.request_id)
-    if request is None or await MemberRepository(session).role_of(request.project_id, user.id) is None:
-        raise NotFoundError(f"审批单 {approval_id} 不存在")
+    approval = await AuthorizationService(session).require_approval_member(
+        user.id, approval_id
+    )
     return ApprovalRead.model_validate(approval)
 
 
@@ -95,70 +90,31 @@ async def _decide(
     settings: Settings,
     user: User,
 ) -> ApprovalDecisionResult:
-    approval = await ApprovalRepository(session).get(approval_id)
-    if approval is None:
-        raise NotFoundError(f"审批单 {approval_id} 不存在")
-
-    request = await OpRequestRepository(session).get(approval.request_id)
-    if request is None:
-        raise NotFoundError(f"审批单 {approval_id} 关联的申请单不存在")
-
-    role = await MemberRepository(session).role_of(request.project_id, user.id)
-    if role is None or ROLE_RANK[role] < ROLE_RANK[approval.required_role]:
-        raise ForbiddenError(
-            f"需要 {approval.required_role.value} 及以上角色才能审批该申请",
-            code="APPROVER_NOT_ALLOWED",
-            details={"required_role": approval.required_role.value},
-        )
-
-    if decision == "approved" and request.applicant_id == user.id:
-        raise ForbiddenError(
-            "审批人不得审批自己的申请", code="SELF_APPROVAL_FORBIDDEN"
-        )
-
-    if approval.status != ApprovalStatus.PENDING:
-        raise ConflictError(
-            f"审批单 {approval_id} 当前状态为 {approval.status.value}，不能重复处理",
-            code="APPROVAL_ALREADY_DECIDED",
-            details={"approval_id": approval_id, "status": approval.status.value},
-        )
-
     now = wf.business_now(settings)
-    if approval.expires_at < now:
-        raise ConflictError(
-            f"审批单 {approval_id} 已于 {approval.expires_at.isoformat()} 过期",
-            code="APPROVAL_EXPIRED",
-            details={"approval_id": approval_id},
-        )
-
-    result = await wf.decide_task(
+    # 唯一的人类审批写入口：授权、自审批限制、pending/过期校验都在命令内部完成
+    result = await wf.record_approval_decision(
         session,
-        task_id=approval.task_id,
-        decision=decision,
+        approval_id=approval_id,
         approver_id=user.id,
+        decision=decision,
         comment=payload.comment,
         now=now,
-        expected_approval_id=approval_id,
     )
     await session.commit()
+    task_id = result["task_id"]
     try:
-        enqueue_resume(
-            str(approval.task_id),
-            decision,
-            user.id,
-            payload.comment,
-            settings,
-            background,
-        )
+        # 只发唤醒信号：worker 从数据库读取已经落库的审批决定
+        enqueue_resume(str(task_id), int(result.get("action_version") or 0), settings, background)
     except ServiceUnavailableError:
-        # 审批已落库但恢复未投递：任务落为 failed，避免停在 waiting_approval 且无法重试
-        await mark_task_failed(
-            settings, str(approval.task_id), "RESUME_ERROR", "审批后恢复未投递到 worker"
+        # 决定与 action 已落库、任务已 queued：保留状态交给恢复扫描重投，不写 failed
+        logger.warning(
+            "api.approval_resume_enqueue_failed",
+            extra={"event": "approval", "task_id": str(task_id)},
         )
         raise
     return ApprovalDecisionResult(
         approval_id=approval_id,
-        task_id=approval.task_id,
+        task_id=task_id,
         decision=decision,
         status=wf.DECISION_TO_APPROVAL[decision],
         request_ids=result["request_ids"],

@@ -11,7 +11,7 @@ import logging
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,16 +30,15 @@ from app.core.errors import (
     ServiceUnavailableError,
 )
 from app.core.redis import RedisClient
-from app.db.models.enums import TaskStatus
+from app.db.models.enums import ExecutionStatus, TaskStatus, UserRole
 from app.db.models.users import User
 from app.db.models.workflow import Task
-from app.db.repositories.projects import MemberRepository, ProjectRepository
+from app.db.repositories.projects import ProjectRepository
 from app.db.repositories.workflow import (
     ExecutionRepository,
     OpRequestRepository,
     TaskRepository,
 )
-from app.mcp.server.guard import member_project_ids
 from app.schemas.common import Page, PageParams
 from app.schemas.workflow import (
     ClarifyRequest,
@@ -49,7 +48,9 @@ from app.schemas.workflow import (
     TaskRead,
 )
 from app.services import idempotency_service
-from app.services.task_dispatch import enqueue_clarify, enqueue_run, mark_task_failed
+from app.services.authorization_service import AuthorizationService
+from app.services.lease_service import consume_clarify_token
+from app.services.task_dispatch import enqueue_clarify, enqueue_run
 
 logger = logging.getLogger(__name__)
 
@@ -111,12 +112,16 @@ async def create_task(
     if payload.project_id is not None:
         if await ProjectRepository(session).get(payload.project_id) is None:
             raise NotFoundError(f"项目 {payload.project_id} 不存在")
-        # 只允许项目成员提交任务，避免在他人项目下产生申请与副作用
-        if await MemberRepository(session).role_of(payload.project_id, user.id) is None:
+        # 非成员 403 PROJECT_FORBIDDEN；角色不足 developer 同样拒绝（403）
+        try:
+            await AuthorizationService(session).require_role(
+                user.id, payload.project_id, UserRole.DEVELOPER
+            )
+        except NotFoundError:
             raise ForbiddenError(
                 f"用户 {user.id} 不是项目 {payload.project_id} 的成员",
                 code="PROJECT_FORBIDDEN",
-            )
+            ) from None
 
     task = Task(
         id=uuid.uuid4(),
@@ -125,6 +130,8 @@ async def create_task(
         project_id=payload.project_id,
         input_text=payload.input_text,
         status=TaskStatus.QUEUED,
+        action="run",
+        action_version=1,
     )
     session.add(task)
     try:
@@ -153,12 +160,9 @@ async def create_task(
         )
 
     try:
-        trigger = enqueue_run(str(task.id), settings, background)
+        trigger = enqueue_run(str(task.id), 1, settings, background)
     except ServiceUnavailableError:
-        # 投递失败时把任务落为 failed，避免"接口 503 但任务永远 queued"
-        await mark_task_failed(
-            settings, str(task.id), "BROKER_UNAVAILABLE", "任务未投递到 worker"
-        )
+        # 投递失败可恢复：保留 queued + action/version，由恢复扫描重投；不写 failed
         logger.error(
             "api.task_enqueue_failed",
             extra={"event": "task", "task_id": str(task.id)},
@@ -178,13 +182,8 @@ async def create_task(
 
 @router.get("/tasks/{task_id}", response_model=TaskRead, summary="查询任务状态")
 async def get_task(task_id: uuid.UUID, session: SessionDep, user: UserDep) -> TaskRead:
-    task = await TaskRepository(session).get(task_id)
-    if task is None:
-        raise NotFoundError(f"任务 {task_id} 不存在")
-    if task.user_id != user.id:
-        member_projects = set(await member_project_ids(session, user.id))
-        if task.project_id not in member_projects:
-            raise NotFoundError(f"任务 {task_id} 不存在")
+    # 任务及其子资源仅申请人本人可见
+    task = await AuthorizationService(session).require_task_owner(user.id, task_id)
     return TaskRead.model_validate(task)
 
 
@@ -202,22 +201,37 @@ async def clarify_task(
     settings: SettingsDep,
     user: UserDep,
 ) -> TaskRead:
-    task = await TaskRepository(session).get(task_id)
-    if task is None or task.user_id != user.id:
-        raise NotFoundError(f"任务 {task_id} 不存在")
+    task = await AuthorizationService(session).require_task_owner(user.id, task_id)
     if task.status != TaskStatus.WAITING_INPUT:
         raise ConflictError(
             f"任务 {task_id} 当前状态为 {task.status.value}，不能补充参数",
             code="TASK_NOT_RESUMABLE",
             details={"status": task.status.value},
         )
+    # 一次性 clarify token：上一轮的迟到补充不能污染下一轮
+    version = await consume_clarify_token(
+        session,
+        task_id=task.id,
+        resume_token=payload.resume_token,
+        values=payload.values,
+    )
+    if version == 0:
+        raise ConflictError(
+            "补充参数已被处理或恢复令牌无效",
+            code="CLARIFY_TOKEN_INVALID",
+            details={"task_id": str(task.id)},
+        )
+    await session.commit()
     try:
-        enqueue_clarify(str(task.id), payload.values, settings, background)
+        enqueue_clarify(str(task.id), version, settings, background)
     except ServiceUnavailableError:
-        await mark_task_failed(
-            settings, str(task.id), "BROKER_UNAVAILABLE", "补充参数未投递到 worker"
+        # 补充参数已被原子接受：保留 queued + action/version，恢复扫描会重投
+        logger.error(
+            "api.clarify_enqueue_failed",
+            extra={"event": "task", "task_id": str(task.id)},
         )
         raise
+    await session.refresh(task)
     return TaskRead.model_validate(task)
 
 
@@ -232,9 +246,7 @@ async def list_task_requests(
     page: PageDep,
     user: UserDep,
 ) -> Page[OpRequestRead]:
-    task = await TaskRepository(session).get(task_id)
-    if task is None or task.user_id != user.id:
-        raise NotFoundError(f"任务 {task_id} 不存在")
+    await AuthorizationService(session).require_task_owner(user.id, task_id)
     rows, total = await OpRequestRepository(session).list(
         task_id=task_id, limit=page.limit, offset=page.offset
     )
@@ -256,11 +268,14 @@ async def list_task_executions(
     session: SessionDep,
     page: PageDep,
     user: UserDep,
+    execution_status: Annotated[ExecutionStatus | None, Query(alias="status")] = None,
 ) -> Page[ExecutionRead]:
-    task = await TaskRepository(session).get(task_id)
-    if task is None or task.user_id != user.id:
-        raise NotFoundError(f"任务 {task_id} 不存在")
-    rows = list(await ExecutionRepository(session).list_by_task(task_id))
+    await AuthorizationService(session).require_task_owner(user.id, task_id)
+    rows = list(
+        await ExecutionRepository(session).list_by_task(
+            task_id, status=execution_status
+        )
+    )
     window = rows[page.offset : page.offset + page.limit]
     return Page(
         items=[ExecutionRead.model_validate(row) for row in window],

@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 import pytest
+from conftest import ADMIN_TOKEN
 
 from app.agent.runner import run_task
 from app.core import clock
@@ -130,24 +131,33 @@ def seeded(settings: Any, clean_db: None) -> Any:
         clock.set_default_clock(previous)
 
 
-async def test_task_lock_blocks_concurrent_run(seeded: Any, settings: Any, db_dsn: str) -> None:
+async def test_pg_advisory_lock_blocks_concurrent_run(
+    seeded: Any, settings: Any, db_dsn: str
+) -> None:
+    """执行互斥已从 Redis 迁移到 PostgreSQL advisory lock（Redis 不可用也不放行）。"""
+    from app.db.session import Database
+    from app.services.lease_service import task_advisory_lock
+
     task_id = await create_task(settings)
-    redis = RedisClient(settings)
-    key = redis.key(f"lock:task:{task_id}")
+    database = Database(settings)
+    holder = Database(settings)
     try:
-        assert await redis.set_nx(key, "another-worker", ttl_seconds=60) is True
-        with pytest.raises(ConflictError) as excinfo:
-            await run_task(task_id, settings=settings)
-        assert excinfo.value.code == "TASK_LOCKED"
-        assert excinfo.value.http_status == 409
-        # 锁被占用时不得改动任务状态
-        assert (
-            await fetchval(db_dsn, "select status from tasks where id = $1", uuid.UUID(task_id))
-            == "queued"
-        )
-        await redis.delete(key)
+        async with task_advisory_lock(holder, uuid.UUID(task_id)) as acquired:
+            assert acquired is True
+            with pytest.raises(ConflictError) as excinfo:
+                await run_task(task_id, settings=settings)
+            assert excinfo.value.code == "TASK_LOCKED"
+            assert excinfo.value.http_status == 409
+            # 锁被占用时不得改动任务状态
+            assert (
+                await fetchval(
+                    db_dsn, "select status from tasks where id = $1", uuid.UUID(task_id)
+                )
+                == "queued"
+            )
     finally:
-        await redis.close()
+        await holder.dispose()
+        await database.dispose()
 
 
 async def test_celery_eager_runs_workflow_to_approval(
@@ -207,7 +217,8 @@ async def test_expire_approvals_task_marks_expired_and_resumes(
         try:
             await conn.execute(
                 "update approvals set expires_at = $1 where task_id = $2",
-                datetime.now(UTC) - timedelta(hours=2),
+                # 用冻结的业务时间而非真实时间，避免用例随运行日期漂移
+                clock.now().astimezone(UTC) - timedelta(hours=2),
                 uuid.UUID(task_id),
             )
         finally:
@@ -238,10 +249,10 @@ async def test_expire_approvals_task_marks_expired_and_resumes(
     assert await fetchval(db_dsn, "select count(*) from executions") == 0
 
 
-def test_broker_failure_marks_task_failed(
+def test_broker_failure_keeps_task_queued_for_recovery(
     seeded_client: Any, db_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """broker 不可用时接口 503，且任务不会永久停留在 queued。"""
+    """broker 不可用时接口 503，但已创建任务保持 queued 等待恢复扫描，不写 failed。"""
     from app.core.errors import ServiceUnavailableError
 
     def _boom(*_args: Any, **_kwargs: Any) -> None:
@@ -260,12 +271,18 @@ def test_broker_failure_marks_task_failed(
     assert response.status_code == 503
     assert response.json()["code"] == "BROKER_UNAVAILABLE"
 
-    state = _fetchval_sync(
+    status = _fetchval_sync(
         db_dsn,
-        "select status || '|' || error_code from tasks where client_request_id = $1",
+        "select status from tasks where client_request_id = $1",
         "broker-fail-0001",
     )
-    assert state == "failed|BROKER_UNAVAILABLE"
+    code = _fetchval_sync(
+        db_dsn,
+        "select coalesce(error_code, '') from tasks where client_request_id = $1",
+        "broker-fail-0001",
+    )
+    assert status == "queued"
+    assert code == ""
 
 
 def _fetchval_sync(dsn: str, sql: str, *args: Any) -> Any:
@@ -300,7 +317,7 @@ def test_member_cache_hit_and_invalidate(seeded_client: Any) -> None:
     assert second.json() == first.json()
 
     seeded = seeded_client.post(
-        "/api/v1/admin/seed", headers={"X-Admin-Token": "dev-admin-token"}
+        "/api/v1/admin/seed", headers={"X-Admin-Token": ADMIN_TOKEN}
     )
     assert seeded.status_code == 200
 
@@ -364,7 +381,7 @@ async def test_client_request_id_uses_redis_and_db(
         async with database.session() as session:
             existing = await TaskRepository(session).get_by_client_request_id("cid-integration-1")
             assert existing is not None and str(existing.id) == created_id
-        assert enqueue_run(created_id, settings, BackgroundTasks()) == "inline"
+        assert enqueue_run(created_id, 1, settings, BackgroundTasks()) == "inline"
     finally:
         await redis.close()
         await database.dispose()

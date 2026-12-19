@@ -14,7 +14,7 @@ from app.core import clock
 from app.db.models.enums import ProjectEnv, RequestType, ResourceStatus, ResourceType, UserRole
 from app.db.models.resources import Resource
 from app.db.repositories.projects import ProjectRepository
-from app.db.repositories.resources import ResourceRepository
+from app.db.repositories.resources import QuotaRepository, ResourceRepository
 from app.mcp.schemas import (
     CheckQuotaInput,
     CreateResourceRequestInput,
@@ -80,6 +80,19 @@ def _remaining(usage: QuotaUsage) -> dict[str, Any]:
     }
 
 
+def _ensure_zone_matches_env(env: str, zone: str | None) -> None:
+    """MCP 侧独立校验：zone 必须属于 env 对应空间，不能只依赖 Agent/Pydantic。"""
+    if zone is None:
+        return
+    expected_prefix = "prd-" if env == "prod" else "stg-"
+    if not zone.startswith(expected_prefix):
+        raise ToolFailure(
+            "ZONE_ENV_MISMATCH",
+            f"env={env} 时 zone 必须以 {expected_prefix} 开头，实际为 {zone}",
+            details={"env": env, "zone": zone, "expected_prefix": expected_prefix},
+        )
+
+
 async def _query_resource(params: QueryResourceInput, ctx: ToolContext) -> dict[str, Any]:
     if params.project_id is not None:
         await require_member(ctx.session, project_id=params.project_id, actor_id=ctx.actor_id)
@@ -142,6 +155,7 @@ async def _create_resource_request(
         project_id=params.project_id,
         request_type=RequestType.RESOURCE,
     )
+    _ensure_zone_matches_env(params.env, params.zone)
     try:
         approved = validate_payload("resource", request.payload)
     except ValidationError as exc:
@@ -150,8 +164,8 @@ async def _create_resource_request(
             f"申请单 {request.request_no} 的 payload 非法，拒绝执行",
             details={"request_id": request.id},
         ) from exc
-    ensure_request_payload_matches(
-        request,
+    requested = validate_payload(
+        "resource",
         {
             "resource_type": params.resource_type,
             "cpu": params.cpu,
@@ -159,9 +173,10 @@ async def _create_resource_request(
             "disk_gb": params.disk_gb,
             "count": params.count,
             "env": params.env,
+            "zone": params.zone,
         },
-        payload=approved,
     )
+    ensure_request_payload_matches(request, requested, approved=approved)
 
     project = await ProjectRepository(ctx.session).get(params.project_id)
     if project is None:
@@ -181,6 +196,13 @@ async def _create_resource_request(
         )
 
     resource_type = ResourceType(params.resource_type)
+    # 配额行锁：保证"统计 → 判定 → 选资源"在同一事务内串行，避免并发超卖。
+    # 锁顺序：已审批申请单（前面已校验）→ 配额行 → 资源行。
+    quota = await QuotaRepository(ctx.session).get_for_update(
+        params.project_id, resource_type
+    )
+    if quota is None:
+        raise ToolFailure("NOT_FOUND", f"项目 {project.code} 未配置 {params.resource_type} 配额")
     usage = _usage_of(await list_quota_usage(ctx.session, params.project_id), resource_type)
     if usage is None:
         raise ToolFailure("NOT_FOUND", f"项目 {project.code} 未配置 {params.resource_type} 配额")
@@ -205,16 +227,22 @@ async def _create_resource_request(
 
     spec = cast(Any, Resource.spec)
     zone_prefix = "prd" if params.env == ProjectEnv.PROD.value else "stg"
+    conditions = [
+        Resource.type == resource_type,
+        Resource.status == ResourceStatus.AVAILABLE,
+        sa_cast(spec["cpu"].astext, Numeric(10, 2)) >= Decimal(str(params.cpu)),
+        sa_cast(spec["memory_gb"].astext, Numeric(10, 2))
+        >= Decimal(str(params.memory_gb)),
+        sa_cast(spec["disk_gb"].astext, Numeric(10, 2))
+        >= Decimal(str(params.disk_gb)),
+    ]
+    # 始终限制在 env 对应的 stg/prd 空间内；zone 非空时再精确匹配
+    conditions.append(spec["zone"].astext.like(f"{zone_prefix}%"))
+    if params.zone:
+        conditions.append(spec["zone"].astext == params.zone)
     stmt = (
         select(Resource)
-        .where(
-            Resource.type == resource_type,
-            Resource.status == ResourceStatus.AVAILABLE,
-            spec["zone"].astext.like(f"{zone_prefix}%"),
-            sa_cast(spec["cpu"].astext, Numeric(10, 2)) >= Decimal(str(params.cpu)),
-            sa_cast(spec["memory_gb"].astext, Numeric(10, 2)) >= Decimal(str(params.memory_gb)),
-            sa_cast(spec["disk_gb"].astext, Numeric(10, 2)) >= Decimal(str(params.disk_gb)),
-        )
+        .where(*conditions)
         .order_by(Resource.id)
         .limit(params.count)
         .with_for_update()
@@ -249,6 +277,7 @@ def register(server: FastMCP) -> None:
     )
     async def query_resource(
         actor: int,
+        actor_token: str,
         project_id: int | None = None,
         resource_type: ResourceTypeName | None = None,
         status: ResourceStatusName | None = None,
@@ -261,6 +290,7 @@ def register(server: FastMCP) -> None:
             QueryResourceInput,
             {
                 "actor": actor,
+                "actor_token": actor_token,
                 "project_id": project_id,
                 "resource_type": resource_type,
                 "status": status,
@@ -279,6 +309,7 @@ def register(server: FastMCP) -> None:
     )
     async def check_quota(
         actor: int,
+        actor_token: str,
         project_id: int,
         resource_type: ResourceTypeName,
         requested_cpu: float | None = None,
@@ -290,6 +321,7 @@ def register(server: FastMCP) -> None:
             CheckQuotaInput,
             {
                 "actor": actor,
+                "actor_token": actor_token,
                 "project_id": project_id,
                 "resource_type": resource_type,
                 "requested_cpu": requested_cpu,
@@ -307,6 +339,7 @@ def register(server: FastMCP) -> None:
     )
     async def create_resource_request(
         actor: int,
+        actor_token: str,
         request_id: int,
         project_id: int,
         resource_type: ResourceTypeName,
@@ -316,12 +349,14 @@ def register(server: FastMCP) -> None:
         idempotency_key: str,
         disk_gb: float = 100,
         count: int = 1,
+        zone: str | None = None,
     ) -> dict[str, Any]:
         return await execute(
             "create_resource_request",
             CreateResourceRequestInput,
             {
                 "actor": actor,
+                "actor_token": actor_token,
                 "request_id": request_id,
                 "project_id": project_id,
                 "resource_type": resource_type,
@@ -330,6 +365,7 @@ def register(server: FastMCP) -> None:
                 "disk_gb": disk_gb,
                 "count": count,
                 "env": env,
+                "zone": zone,
                 "idempotency_key": idempotency_key,
             },
             _create_resource_request,

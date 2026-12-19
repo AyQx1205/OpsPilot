@@ -35,7 +35,7 @@ return 0
 class RedisClient:
     def __init__(self, settings: Settings) -> None:
         self._client: Redis = Redis.from_url(
-            settings.redis_url,
+            settings.redis_connection_url,
             decode_responses=True,
             socket_connect_timeout=SOCKET_CONNECT_TIMEOUT,
             socket_timeout=SOCKET_TIMEOUT,

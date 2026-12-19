@@ -27,7 +27,8 @@ ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = ROOT / "alembic.ini"
 MIGRATIONS_DIR = ROOT / "migrations"
 BASE_URL = os.getenv(
-    "TEST_DATABASE_URL", "postgresql+asyncpg://opspilot:opspilot@127.0.0.1:15432/opspilot"
+    "TEST_DATABASE_URL",
+    "postgresql+asyncpg://opspilot:TestOnly-Postgres-Password-2026@127.0.0.1:15432/opspilot",
 )
 
 

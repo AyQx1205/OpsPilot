@@ -94,6 +94,19 @@ class QuotaRepository(BaseRepository):
             )
         )
 
+    async def get_for_update(
+        self, project_id: int, resource_type: ResourceType
+    ) -> ResourceQuota | None:
+        """锁住配额行：同一项目的配额判定串行化，避免并发超卖。"""
+        return await self.session.scalar(
+            select(ResourceQuota)
+            .where(
+                ResourceQuota.project_id == project_id,
+                ResourceQuota.resource_type == resource_type,
+            )
+            .with_for_update()
+        )
+
     async def list_by_project(self, project_id: int) -> Sequence[ResourceQuota]:
         rows = await self.session.scalars(
             select(ResourceQuota)

@@ -23,7 +23,8 @@ class UserRead(BaseModel):
     id: int
     username: str
     display_name: str
-    email: str
+    # 只对本人显示；其他用户一律为 None
+    email: str | None = None
     department: str | None = None
     is_active: bool
 
