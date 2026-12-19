@@ -166,6 +166,7 @@ def _clone(base: Settings, **overrides: Any) -> Settings:
         "redis_url": "",
         "redis_key_prefix": base.redis_key_prefix,
         "auth_mode": AuthMode.OIDC_JWT,
+        "demo_admin_enabled": True,
         "oidc_issuer": ISSUER,
         "oidc_audience": AUDIENCE,
         "oidc_jwks_url": JWKS_URL,

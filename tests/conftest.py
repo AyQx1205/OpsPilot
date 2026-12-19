@@ -147,6 +147,8 @@ def settings(database_url: str) -> Settings:
         _env_file=None,
         app_env=AppEnv.TEST,
         auth_mode=AuthMode.DEV_HEADER,
+        # 测试环境显式开启模拟管理接口；默认关闭由单元测试与路由测试覆盖
+        demo_admin_enabled=True,
         admin_token=TEST_ADMIN_TOKEN,
         mcp_service_token=TEST_MCP_SERVICE_TOKEN,
         mcp_user_token_secret=TEST_MCP_USER_TOKEN_SECRET,

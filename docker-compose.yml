@@ -25,6 +25,8 @@ x-app-env: &app-env
   LOG_JSON: "true"
   # 安全密钥：留空时应用启动校验会失败（fail-closed），不提供弱默认值
   ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+  # 模拟管理接口（seed/reset）：Compose 强制关闭；docker 环境即使尝试开启也会启动失败
+  DEMO_ADMIN_ENABLED: "false"
   # 数据库/缓存使用组件配置；密码由应用拼装 URL，不需要手工 percent-encode
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"

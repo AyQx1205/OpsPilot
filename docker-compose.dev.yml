@@ -35,6 +35,8 @@ services:
     environment:
       APP_ENV: local
       AUTH_MODE: dev_header
+      # 仅本地 API 进程开启模拟管理接口；其他服务与正式 Compose 保持关闭
+      DEMO_ADMIN_ENABLED: "true"
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
 

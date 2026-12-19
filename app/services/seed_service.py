@@ -124,7 +124,6 @@ PERMISSIONS: tuple[tuple[str, str, str, PermissionStatus, datetime | None], ...]
 )
 
 WORKFLOW_TABLES: tuple[str, ...] = (
-    "audit_logs",
     "executions",
     "approvals",
     "op_requests",
@@ -149,7 +148,6 @@ class SeedResult:
 
 @dataclass(frozen=True, slots=True)
 class ResetResult:
-    audit_logs: int
     executions: int
     approvals: int
     op_requests: int
@@ -285,10 +283,11 @@ async def seed_all(session: AsyncSession) -> SeedResult:
 
 
 async def reset_workflow_data(session: AsyncSession) -> ResetResult:
-    """清空流程域与审计域。
+    """清空流程域，保留审计域。
 
     先解除 permissions.request_id 引用，避免外键阻止删除；
-    使用 DELETE 而非 TRUNCATE，防止 CASCADE 连带清掉主数据。
+    使用 DELETE 而非 TRUNCATE，防止 CASCADE 连带清掉主数据；
+    audit_logs 是 append-only 证据，永不在此删除。
     """
     await session.execute(
         text("UPDATE permissions SET request_id = NULL WHERE request_id IS NOT NULL")

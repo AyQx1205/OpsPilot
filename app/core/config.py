@@ -355,6 +355,8 @@ class Settings(BaseSettings):
     # ------------------------------ 安全 ------------------------------
     # 无可用默认值：任何环境都必须显式配置强凭证
     admin_token: SecretStr = Field(default=SecretStr(""))
+    # 模拟管理接口（seed/reset）：默认关闭，仅 local/test 可显式开启
+    demo_admin_enabled: bool = False
     # 认证模式：必须显式设置，没有默认值；两种模式互斥、互不回退
     # - oidc_jwt：仅接受 OIDC JWT，完全忽略 X-User-Id
     # - dev_header：仅接受 X-User-Id，且只允许 local/test 环境显式启用
@@ -528,6 +530,11 @@ class Settings(BaseSettings):
                 errors.append(
                     "OIDC_ALGORITHMS 只允许非对称算法：" + ", ".join(sorted(invalid))
                 )
+
+        if self.demo_admin_enabled and self.app_env is AppEnv.DOCKER:
+            errors.append(
+                "docker 环境禁止 DEMO_ADMIN_ENABLED=true；模拟管理接口仅限 local/test"
+            )
 
         if errors:
             raise ValueError("凭证/配置校验失败：" + "；".join(errors))

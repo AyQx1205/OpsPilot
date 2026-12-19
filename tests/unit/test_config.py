@@ -602,3 +602,26 @@ def test_oidc_mode_ignores_header_identity() -> None:
     settings = build_settings(auth_mode="oidc_jwt", **OIDC_ENV)
     with pytest.raises(UnauthorizedError):
         asyncio.run(get_principal(settings, make_request({"X-User-Id": "1"})))
+
+
+# ------------------------------ 模拟管理接口开关 ------------------------------
+
+
+def test_demo_admin_defaults_to_disabled() -> None:
+    assert build_settings().demo_admin_enabled is False
+
+
+@pytest.mark.parametrize("app_env", [AppEnv.LOCAL, AppEnv.TEST])
+def test_demo_admin_can_be_enabled_in_local_or_test(app_env: AppEnv) -> None:
+    settings = build_settings(app_env=app_env, demo_admin_enabled=True)
+    assert settings.demo_admin_enabled is True
+
+
+def test_demo_admin_cannot_be_enabled_in_docker() -> None:
+    with pytest.raises(ValidationError, match="DEMO_ADMIN_ENABLED"):
+        build_settings(
+            app_env=AppEnv.DOCKER,
+            auth_mode="oidc_jwt",
+            demo_admin_enabled=True,
+            **OIDC_ENV,
+        )

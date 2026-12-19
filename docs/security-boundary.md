@@ -7,7 +7,7 @@
 | 能力 | 当前实现 | 性质 |
 |---|---|---|
 | 对外 API 用户身份 | `AUTH_MODE=oidc_jwt`：Bearer JWT（验签 + iss/aud/exp/nbf/sub/kid）；`dev_header`：请求头 `X-User-Id` | 生产固定 `oidc_jwt`；`dev_header` 仅 local/test |
-| 管理员接口 | 请求头 `X-Admin-Token` + 环境变量 `ADMIN_TOKEN` | 开发态共享令牌 |
+| 管理员接口 | 默认不注册；`DEMO_ADMIN_ENABLED=true` 且 local/test 才挂载，并仍要求 `X-Admin-Token` + `ADMIN_TOKEN` | 开发态共享令牌 + 环境开关；docker 开启会启动失败 |
 | MCP 服务身份 | `Authorization: Bearer <MCP_SERVICE_TOKEN>` | 只证明调用方是 OpsPilot 主应用/Worker |
 | MCP 用户身份 | 工具入参 `actor_token`（HMAC-SHA256 短时令牌） | 开发态内部身份传递 |
 | 用户令牌签发方 | 主应用/Worker，使用 `MCP_USER_TOKEN_SECRET` | 对称共享密钥 |
@@ -45,7 +45,9 @@ Authorization: Bearer <JWT>（AUTH_MODE=oidc_jwt，验签后取 sub）
 | 项目授权 | `AuthorizationService` 统一成员关系/角色/对象归属/可见项目集合；SQL `IN` 收窄 | 对象详情不存在与无权访问同为 404 |
 | 任务边界 | 任务及其申请/执行子资源仅 owner | 同项目成员也不可见 |
 | 申请/审批读 | 项目成员可见 | 写审批仍走 OPS-001 领域命令 |
-| 管理员 | 仅 `X-Admin-Token` | JWT claims（含 admin 声明）、项目 owner、普通用户身份均不能访问 |
+| 管理员 | 仅 `X-Admin-Token`，且仅在 demo 模式下注册路由 | JWT claims（含 admin 声明）、项目 owner、普通用户身份均不能访问；默认关闭时 404 |
+| 模拟管理开关 | `DEMO_ADMIN_ENABLED` 默认 false；仅 local/test 可开启，docker 校验失败 | 关闭时 seed/reset 不注册（404、OpenAPI 不出现） |
+| 审计保留 | reset 只删流程表，不删 `audit_logs`；seed/reset 成功在同一事务写 `admin.*.completed` SYSTEM 审计 | 历史审计不可被 reset 清除；操作失败回滚不留完成审计 |
 
 ## 2. 当前 HMAC 共享密钥的信任边界
 

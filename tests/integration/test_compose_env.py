@@ -346,6 +346,23 @@ def test_base_compose_auth_env_passes_settings_validation() -> None:
     assert settings.oidc_jwks_url.startswith("https://")
 
 
+def test_default_compose_keeps_demo_admin_disabled() -> None:
+    rendered = _rendered()
+    for name in ("migrate", "mcp-server", "api", "worker", "beat"):
+        env = rendered["services"][name]["environment"]
+        assert env["DEMO_ADMIN_ENABLED"] == "false", name
+
+
+def test_dev_overlay_enables_demo_admin_only_for_api() -> None:
+    rendered = _rendered(files=("docker-compose.yml", DEV_FILE))
+    api_env = rendered["services"]["api"]["environment"]
+    assert api_env["DEMO_ADMIN_ENABLED"] == "true"
+    assert api_env["APP_ENV"] == "local"
+    for name in ("migrate", "mcp-server", "worker", "beat"):
+        env = rendered["services"][name]["environment"]
+        assert env["DEMO_ADMIN_ENABLED"] == "false", name
+
+
 def test_dev_overlay_auth_env_passes_settings_validation() -> None:
     """按 README 使用 dev overlay 时渲染出 local + dev_header，且不要求 OIDC 参数。"""
     env = {

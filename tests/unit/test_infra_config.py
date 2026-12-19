@@ -164,6 +164,8 @@ def test_generate_env_file_writes_strong_secrets_without_echo(
         # 生成的密钥不得出现在 stdout/stderr（脚本只打印路径）
         assert secrets[key] not in captured.out
         assert secrets[key] not in captured.err
+    # 非秘密开关原样保留，供本地原生开发启用模拟管理接口
+    assert secrets["DEMO_ADMIN_ENABLED"] == "true"
     # 用同一套配置校验真实读取生成的 .env（先清掉测试进程注入的环境变量）
     for name in Settings.model_fields:
         monkeypatch.delenv(name.upper(), raising=False)
@@ -171,6 +173,7 @@ def test_generate_env_file_writes_strong_secrets_without_echo(
     assert settings.admin_token.get_secret_value() == secrets["ADMIN_TOKEN"]
     assert settings.postgres_password.get_secret_value() == secrets["POSTGRES_PASSWORD"]
     assert settings.redis_password.get_secret_value() == secrets["REDIS_PASSWORD"]
+    assert settings.demo_admin_enabled is True
 
 
 def test_generate_env_cli_refuses_overwrite_via_subprocess(tmp_path: Path) -> None:
