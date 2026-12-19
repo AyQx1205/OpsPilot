@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from datetime import timedelta
 from typing import Any
 
@@ -22,6 +23,7 @@ from app.db.models.enums import TaskStatus
 from app.db.models.workflow import Task
 from app.db.session import Database
 from app.services import workflow_service as wf
+from app.services.lease_service import LeaseLost, requeue_expired_lease
 from app.services.task_dispatch import mark_task_failed
 from app.worker.celery_app import celery_app
 
@@ -44,7 +46,7 @@ def _settings() -> Settings:
 
 def _is_skippable(exc: BaseException) -> bool:
     """锁/租约冲突说明任务已有执行者，不能据此判终态。"""
-    if isinstance(exc, SkippableDelivery):
+    if isinstance(exc, (SkippableDelivery, LeaseLost)):
         return True
     return isinstance(exc, ConflictError) and exc.code in {"TASK_LOCKED", "TASK_LEASE_HELD"}
 
@@ -92,22 +94,23 @@ def run_workflow(
             )
             return _skipped_summary(task_id, reason)
         logger.exception("worker.run_failed", extra={"event": "task", "task_id": task_id})
-        # 注意：已持有租约的 Worker 在 runner 内做过 fenced 失败收尾；
-        # 这里的兜底只对"尚未被认领"的任务生效（终态短路）。
-        try:
-            asyncio.run(
-                mark_task_failed(
-                    settings,
-                    task_id,
-                    "RESUME_ERROR" if action_version is not None else "WORKFLOW_ERROR",
-                    "工作流恢复失败" if action_version is not None else "工作流执行异常",
+        # 只有"仍未被认领的初始执行"才允许系统 failed；
+        # 已接受 action 的任务保持 queued，交给恢复扫描重投。
+        if asyncio.run(_should_mark_failed(settings, task_id)):
+            try:
+                asyncio.run(
+                    mark_task_failed(
+                        settings,
+                        task_id,
+                        "WORKFLOW_ERROR",
+                        "工作流执行异常",
+                    )
                 )
-            )
-        except Exception:
-            logger.exception(
-                "worker.mark_failed_error",
-                extra={"event": "task", "task_id": task_id},
-            )
+            except Exception:
+                logger.exception(
+                    "worker.mark_failed_error",
+                    extra={"event": "task", "task_id": task_id},
+                )
         raise
     summary = {
         "task_id": task_id,
@@ -158,6 +161,19 @@ async def _expire(settings: Settings) -> list[dict[str, Any]]:
         await database.dispose()
 
 
+async def _should_mark_failed(settings: Settings, task_id: str) -> bool:
+    """仅未认领的初始 run 才允许 worker 兜底失败。"""
+    database = Database(settings)
+    try:
+        async with database.session() as session:
+            task = await session.get(Task, uuid.UUID(task_id))
+            if task is None or task.status is not TaskStatus.QUEUED:
+                return False
+            return task.action == "run" and task.lease_token is None
+    finally:
+        await database.dispose()
+
+
 async def _stale_tasks(settings: Settings) -> list[tuple[str, str, int]]:
     database = Database(settings)
     now = clock.now()
@@ -180,10 +196,18 @@ async def _stale_tasks(settings: Settings) -> list[tuple[str, str, int]]:
                     .limit(50)
                 )
             ).all()
-            return [
-                (str(task.id), task.action, int(task.action_version))
-                for task in rows
-                if task.action != "idle"
-            ]
+            recovered: list[tuple[str, str, int]] = []
+            for task in rows:
+                if task.action == "idle":
+                    continue
+                if task.status is TaskStatus.RUNNING and not await requeue_expired_lease(
+                    session, task.id
+                ):
+                    # 过期租约：先把任务放回 queued，再按当前 action/version 重投
+                    continue
+                recovered.append(
+                    (str(task.id), task.action, int(task.action_version))
+                )
+            return recovered
     finally:
         await database.dispose()

@@ -329,7 +329,8 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 3. **迁移**：`alembic upgrade head` 必须在新库/新容器上先执行；`alembic check` 可校验模型与迁移是否漂移。
 4. **索引**：`ingest_kb.py` 幂等，但 Milvus Lite 是**单进程文件锁**——API 与脚本同时跑时，脚本侧 RAG 会降级（日志 `rag.vector_store_unavailable`），不影响审批与执行。
 5. **重复演示**：资源会累计占用 `proj-a` 配额；配额耗尽后申请会被 `QUOTA_EXCEEDED` 拒绝，需要备份后重建数据卷（此操作会清空数据，先确认备份）。
-5.1 **执行租约**：`TASK_LEASE_TTL_SECONDS`（默认 60）决定租约过期与心跳间隔（TTL/3）。租约过期后恢复扫描会重新投递；结果写入必须携带匹配 `lease_token`，旧 Worker 会被拒绝。传输不确定的结果写入 `executions.status=unknown`，需人工核对，不会被改写成 failed。
+5.1 **执行租约与状态机**：`TASK_LEASE_TTL_SECONDS`（默认 60）决定租约过期与心跳间隔（TTL/3）。只有 queued 且 action/version 匹配的任务可被认领，认领同事务置 running；租约过期后恢复扫描先放回 queued 再重投。结果写入必须携带匹配 `lease_token`，旧 Worker 会被拒绝。传输不确定的结果写入 `executions.status=unknown`（可按 `status=unknown` 查询），需人工核对，不会被改写成 failed。
+5.2 **失败与投递语义**：broker/投递失败不写 failed，保留 queued + action/version 由恢复扫描重投；已接受 action 的执行异常由持有租约的 runner fenced 收尾。终态收尾只把有成功 Execution 的申请置 succeeded，未尝试申请 cancelled，策略阻断 failed，pending 审批由系统置 cancelled。
 6. **变更窗口**：部署业务在工作日 10:00–18:00 之外、以及每月最后一个工作日会被拒绝，这是预期行为而非故障。
 7. **Windows 事件循环**：psycopg 异步要求 SelectorEventLoop。`app/__init__.py` 在导入时切策略；uvicorn 自建 Proactor 循环时由
    `app/core/compat.py::run_with_compatible_loop` 把工作流放到独立 Selector 循环执行。

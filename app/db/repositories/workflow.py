@@ -12,7 +12,12 @@ from typing import Any
 
 from sqlalchemy import func, select, update
 
-from app.db.models.enums import ApprovalStatus, RequestStatus, RequestType
+from app.db.models.enums import (
+    ApprovalStatus,
+    ExecutionStatus,
+    RequestStatus,
+    RequestType,
+)
 from app.db.models.projects import ProjectMember
 from app.db.models.workflow import Approval, Execution, OpRequest, Task, TaskEvent
 from app.db.repositories.base import BaseRepository, fetch_page
@@ -248,11 +253,20 @@ class ExecutionRepository(BaseRepository):
             select(Execution).where(Execution.idempotency_key == key)
         )
 
-    async def list_by_task(self, task_id: uuid.UUID) -> Sequence[Execution]:
+    async def list_by_task(
+        self, task_id: uuid.UUID, *, status: ExecutionStatus | None = None
+    ) -> Sequence[Execution]:
+        conditions = [Execution.task_id == task_id]
+        if status is not None:
+            conditions.append(Execution.status == status)
         rows = await self.session.scalars(
-            select(Execution).where(Execution.task_id == task_id).order_by(Execution.step_no)
+            select(Execution).where(*conditions).order_by(Execution.step_no)
         )
         return rows.all()
+
+    async def list_unknown(self, task_id: uuid.UUID) -> Sequence[Execution]:
+        """结果不确定的执行记录：供人工核对/对账，不自动重试。"""
+        return await self.list_by_task(task_id, status=ExecutionStatus.UNKNOWN)
 
     async def lock_key(self, key: str) -> None:
         """事务级咨询锁：同一幂等键的并发执行串行化。"""

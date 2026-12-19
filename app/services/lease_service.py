@@ -4,8 +4,9 @@
 
 1. **advisory lock**：同一 task 的图执行全程持有 session 级 advisory lock；
    worker 崩溃导致连接断开时由 PostgreSQL 自动释放，不会留下永久锁。
-2. **lease**：`tasks.lease_owner/lease_token/lease_expires_at` 通过原子 UPDATE
-   抢占；执行期间按 TTL/3 心跳续租；过期后允许其他 Worker 接管。
+2. **lease**：只有 `status=queued`、动作非 idle、动作版本匹配且当前无有效租约的任务
+   可以被原子认领；认领时同事务把任务置为 `running`。执行期间按 TTL/3 心跳续租，
+   只有 `running` 且 token 匹配才续租成功；过期后由恢复扫描重新入队。
 3. **fencing**：所有结果写入都校验 `lease_token`；旧 Worker 写入直接抛
    `LeaseLost`，零写入。
 4. **analysis action**：`tasks.action` + `action_version` 持久化“下一次要做什么”，
@@ -120,19 +121,28 @@ async def claim_task_lease(
     task_id: uuid.UUID,
     owner: str,
     ttl_seconds: int,
+    expected_action: str | None = None,
+    expected_version: int | None = None,
 ) -> TaskLease | None:
     """原子抢占租约：仅当租约为空或已过期且任务未终态时成功。"""
     now = clock.now()
     token = uuid.uuid4().hex
     expires_at = now + timedelta(seconds=ttl_seconds)
+    conditions = [
+        Task.id == task_id,
+        Task.status == TaskStatus.QUEUED,
+        Task.action != ACTION_IDLE,
+        (Task.lease_expires_at.is_(None)) | (Task.lease_expires_at < now),
+    ]
+    if expected_action is not None:
+        conditions.append(Task.action == expected_action)
+    if expected_version is not None:
+        conditions.append(Task.action_version == expected_version)
     result = await session.execute(
         update(Task)
-        .where(
-            Task.id == task_id,
-            Task.status.not_in(TERMINAL_STATUSES),
-            (Task.lease_expires_at.is_(None)) | (Task.lease_expires_at < now),
-        )
+        .where(*conditions)
         .values(
+            status=TaskStatus.RUNNING,
             lease_owner=owner,
             lease_token=token,
             lease_expires_at=expires_at,
@@ -149,16 +159,38 @@ async def claim_task_lease(
 async def renew_task_lease(
     session: AsyncSession, *, task_id: uuid.UUID, token: str, ttl_seconds: int
 ) -> bool:
-    """心跳续租：只有当前 token 持有者且任务未终态时成功。"""
+    """心跳续租：只有 running 且当前 token 持有者成功。"""
     now = clock.now()
     result = await session.execute(
         update(Task)
         .where(
             Task.id == task_id,
             Task.lease_token == token,
-            Task.status.not_in(TERMINAL_STATUSES),
+            Task.status == TaskStatus.RUNNING,
         )
         .values(lease_expires_at=now + timedelta(seconds=ttl_seconds))
+    )
+    await session.flush()
+    return bool(getattr(result, "rowcount", 0))
+
+
+async def requeue_expired_lease(session: AsyncSession, task_id: uuid.UUID) -> bool:
+    """恢复扫描用：running 且租约已过期的任务重新入队（保留 action/version）。"""
+    now = clock.now()
+    result = await session.execute(
+        update(Task)
+        .where(
+            Task.id == task_id,
+            Task.status == TaskStatus.RUNNING,
+            Task.lease_expires_at.is_not(None),
+            Task.lease_expires_at < now,
+        )
+        .values(
+            status=TaskStatus.QUEUED,
+            lease_owner=None,
+            lease_token=None,
+            lease_expires_at=None,
+        )
     )
     await session.flush()
     return bool(getattr(result, "rowcount", 0))
@@ -225,11 +257,11 @@ async def consume_clarify_token(
             Task.clarify_token == resume_token,
         )
         .values(
+            status=TaskStatus.QUEUED,
             action=ACTION_CLARIFY_RESUME,
             action_version=Task.action_version + 1,
             clarify_token=None,
             clarify_input=dict(values),
-            pending={"type": "clarify"},
         )
         .returning(Task.action_version)
     )

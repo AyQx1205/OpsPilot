@@ -24,7 +24,7 @@ from app.db.models.enums import (
     TaskStatus,
 )
 from app.db.models.workflow import Execution, OpRequest, Task, TaskEvent
-from app.db.repositories.workflow import ApprovalRepository
+from app.db.repositories.workflow import ApprovalRepository, ExecutionRepository
 from app.db.session import Database
 from app.mcp.client.manager import MCPError
 from app.mcp.server import database as mcp_database
@@ -99,6 +99,8 @@ async def test_lease_claim_renew_expire_and_takeover(
             session, task_id=task_id, owner="worker-a", ttl_seconds=30
         )
         assert first is not None
+        task = await session.get(Task, task_id)
+        assert task is not None and task.status is TaskStatus.RUNNING
 
     # 租约未过期：第二个 Worker 抢不到
     async with env.session() as session:
@@ -132,6 +134,9 @@ async def test_lease_claim_renew_expire_and_takeover(
             .values(lease_expires_at=clock.now() - timedelta(seconds=1))
         )
     async with env.session() as session:
+        # running + 过期租约先由恢复扫描放回 queued
+        assert await lease.requeue_expired_lease(session, task_id) is True
+    async with env.session() as session:
         second = await lease.claim_task_lease(
             session, task_id=task_id, owner="worker-b", ttl_seconds=30
         )
@@ -163,6 +168,8 @@ async def test_old_worker_result_is_rejected_with_zero_writes(
             .values(lease_expires_at=clock.now() - timedelta(seconds=1))
         )
     async with env.session() as session:
+        assert await lease.requeue_expired_lease(session, task_id) is True
+    async with env.session() as session:
         fresh = await lease.claim_task_lease(
             session, task_id=task_id, owner="new-worker", ttl_seconds=30
         )
@@ -180,7 +187,8 @@ async def test_old_worker_result_is_rejected_with_zero_writes(
     async with env.session() as session:
         task = await session.get(Task, task_id)
         assert task is not None
-        assert task.status is TaskStatus.QUEUED
+        # 新 Worker 已认领：状态是 running；旧 Worker 没有把它写成 succeeded
+        assert task.status is TaskStatus.RUNNING
         events = await session.scalar(
             select(func.count()).select_from(TaskEvent).where(TaskEvent.task_id == task_id)
         )
@@ -270,7 +278,7 @@ async def test_completed_checkpoint_is_projected_without_reexecution(
             update(Task)
             .where(Task.id == task_id)
             .values(
-                status=TaskStatus.RUNNING,
+                status=TaskStatus.QUEUED,
                 action="run",
                 action_version=1,
                 lease_owner=None,
@@ -342,6 +350,12 @@ async def test_recover_scan_finds_undispatched_and_expired_lease(
     assert str(running_id) in stale_ids
     assert str(live_id) not in stale_ids
 
+    async with env.session() as session:
+        recovered = await session.get(Task, running_id)
+        assert recovered is not None
+        assert recovered.status is TaskStatus.QUEUED
+        assert recovered.lease_token is None
+
 
 # ------------------------------ 结果不确定（unknown） ------------------------------
 
@@ -385,6 +399,9 @@ async def test_transport_uncertainty_is_unknown_not_failed(
         )
         assert execution is not None
         assert execution.status is ExecutionStatus.UNKNOWN
+        # unknown 可查询，供对账/人工重试
+        unknown_rows = await ExecutionRepository(session).list_unknown(task_id)
+        assert [row.id for row in unknown_rows] == [execution.id]
         request = await session.scalar(
             select(OpRequest).where(OpRequest.task_id == task_id)
         )
@@ -485,3 +502,233 @@ async def test_concurrent_requests_cannot_exceed_quota(
             )
         ).scalar_one()
         assert status == "approved"
+
+
+# ------------------------------ R1：认领条件与投递失败 ------------------------------
+
+
+async def test_claim_requires_queued_action_and_matching_version(
+    env: Database, settings: Any
+) -> None:
+    """认领只接受 queued + 非 idle action + 版本匹配，并在同一事务置 running。"""
+    task_id = await create_task(settings)
+
+    async with env.session() as session:
+        assert (
+            await lease.claim_task_lease(
+                session,
+                task_id=task_id,
+                owner="worker-a",
+                ttl_seconds=30,
+                expected_action="run",
+                expected_version=999,
+            )
+            is None
+        )
+        task = await session.get(Task, task_id)
+        assert task is not None and task.status is TaskStatus.QUEUED
+
+    async with env.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        task.action = "idle"
+    async with env.session() as session:
+        assert (
+            await lease.claim_task_lease(
+                session,
+                task_id=task_id,
+                owner="worker-a",
+                ttl_seconds=30,
+                expected_action="run",
+                expected_version=1,
+            )
+            is None
+        )
+
+    async with env.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        task.action = "run"
+        task.action_version = 1
+    async with env.session() as session:
+        assert (
+            await lease.claim_task_lease(
+                session,
+                task_id=task_id,
+                owner="worker-a",
+                ttl_seconds=30,
+                expected_action="clarify_resume",
+                expected_version=1,
+            )
+            is None
+        )
+
+    async with env.session() as session:
+        claimed = await lease.claim_task_lease(
+            session,
+            task_id=task_id,
+            owner="worker-a",
+            ttl_seconds=30,
+            expected_action="run",
+            expected_version=1,
+        )
+        assert claimed is not None
+        task = await session.get(Task, task_id)
+        assert task is not None and task.status is TaskStatus.RUNNING
+        assert task.lease_token == claimed.token
+
+
+async def test_broker_failure_keeps_action_queued_and_scan_redelivers(
+    env: Database, settings: Any, mcp_caller: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """已接受 action 投递失败：保持 queued，恢复扫描重投后正常完成。"""
+    from fastapi import BackgroundTasks
+
+    from app.core.config import TaskTrigger
+    from app.core.errors import ServiceUnavailableError
+    from app.services.task_dispatch import enqueue_resume
+    from app.worker import tasks as worker_tasks
+
+    task_id = await create_task(settings)
+    async with mcp_caller() as caller:
+        first = await run_task(str(task_id), settings=settings, tool_client=caller)
+        assert first.get("__interrupt__")
+        await approve_task(env, settings, task_id)
+
+    async with env.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None and task.status is TaskStatus.QUEUED
+        version = int(task.action_version)
+
+    celery_settings = settings.model_copy(update={"task_trigger": TaskTrigger.CELERY})
+
+    def broken_delay(*_: Any, **__: Any) -> None:
+        raise RuntimeError("broker down")
+
+    monkeypatch.setattr(worker_tasks.run_workflow, "delay", broken_delay, raising=False)
+    with pytest.raises(ServiceUnavailableError):
+        enqueue_resume(str(task_id), version, celery_settings, BackgroundTasks())
+
+    async with env.session() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        assert task.status is TaskStatus.QUEUED
+        assert task.action == "approval_resume"
+        assert task.action_version == version
+        # 让恢复扫描认为这是"未投递成功"的旧消息
+        await session.execute(
+            update(Task)
+            .where(Task.id == task_id)
+            .values(updated_at=clock.now() - timedelta(minutes=5))
+        )
+
+    delivered: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        worker_tasks.run_workflow,
+        "delay",
+        lambda tid, ver: delivered.append((tid, int(ver))),
+        raising=False,
+    )
+    monkeypatch.setattr(worker_tasks, "_settings", lambda: celery_settings)
+    summary = await asyncio.to_thread(worker_tasks.recover_stale_tasks)
+    assert summary["recovered"] >= 1
+    assert (str(task_id), version) in delivered
+
+    async with mcp_caller() as caller:
+        result = await run_task(
+            str(task_id), action_version=version, settings=settings, tool_client=caller
+        )
+    assert result["status"] == "succeeded"
+
+
+async def test_multi_project_quota_race_has_no_partial_allocation(
+    env: Database, settings: Any, mcp_caller: Any, approved_request_factory: Any
+) -> None:
+    """不同项目并发争抢同一资源池：锁顺序保证只有一个成功，无部分分配。"""
+    async with env.session() as session:
+        await session.execute(
+            text(
+                "update resources set status = 'maintenance' "
+                "where type = 'vm' and status = 'available' and code <> 'vm-stg-0004'"
+            )
+        )
+        for project_id in (1, 2):
+            used = (
+                await session.execute(
+                    text(
+                        "select count(*) from resources where project_id = :p "
+                        "and type = 'vm' and status = 'allocated'"
+                    ),
+                    {"p": project_id},
+                )
+            ).scalar_one()
+            await session.execute(
+                text(
+                    "update resource_quotas set max_count = :count, cpu_limit = 100, "
+                    "memory_limit_gb = 100 where project_id = :p and resource_type = 'vm'"
+                ),
+                {"count": int(used) + 1, "p": project_id},
+            )
+
+    payload = {
+        "resource_type": "vm",
+        "cpu": 1,
+        "memory_gb": 1,
+        "disk_gb": 10,
+        "count": 1,
+        "env": "staging",
+    }
+    request_a = await approved_request_factory(
+        env, actor_id=BOB, project_id=1, request_type="resource", payload=payload
+    )
+    request_b = await approved_request_factory(
+        env, actor_id=BOB, project_id=2, request_type="resource", payload=payload
+    )
+
+    async def allocate(caller: Any, request_id: int, project_id: int, key: str) -> Any:
+        return await caller.call_tool(
+            "create_resource_request",
+            {
+                "actor": BOB,
+                "request_id": request_id,
+                "project_id": project_id,
+                **payload,
+                "idempotency_key": key,
+            },
+        )
+
+    async with mcp_caller() as caller_a, mcp_caller() as caller_b:
+        results = await asyncio.gather(
+            allocate(caller_a, request_a, 1, "multi-proj-key-1"),
+            allocate(caller_b, request_b, 2, "multi-proj-key-2"),
+            return_exceptions=True,
+        )
+
+    successes = [item for item in results if isinstance(item, dict) and item.get("codes")]
+    failures = [item for item in results if isinstance(item, Exception)]
+    assert len(successes) == 1, results
+    assert len(failures) == 1, results
+    assert getattr(failures[0], "code", "") in {"NO_RESOURCE_AVAILABLE", "QUOTA_EXCEEDED"}
+
+    async with env.session() as session:
+        assigned = (
+            await session.execute(
+                text(
+                    "select project_id, count(*) from resources "
+                    "where code = 'vm-stg-0004' group by project_id"
+                )
+            )
+        ).all()
+        assert len(assigned) == 1
+        assert assigned[0][1] == 1
+        assert assigned[0][0] in (1, 2)
+        total = (
+            await session.execute(
+                text(
+                    "select count(*) from resources where project_id in (1, 2) "
+                    "and type = 'vm' and status = 'allocated'"
+                )
+            )
+        ).scalar_one()
+        # 原各有 2/1 台已分配，本次只增加 1 台
+        assert int(total) in (4, 5)

@@ -208,9 +208,10 @@ async def test_inline_handlers_skip_failure_on_task_lock(
 
 
 @pytest.mark.asyncio
-async def test_inline_resume_failure_marks_task_failed(
+async def test_inline_resume_failure_stays_recoverable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """已接受 action 的恢复异常不得写 failed：保持 queued 交给恢复扫描。"""
     from app.services import task_dispatch
 
     marked: list[tuple[Any, ...]] = []
@@ -226,9 +227,34 @@ async def test_inline_resume_failure_marks_task_failed(
 
     await task_dispatch.resume_inline("task-fail-1", 1, settings_with())
 
-    assert len(marked) == 1
-    assert marked[0][1] == "task-fail-1"
-    assert marked[0][2] == "RESUME_ERROR"
+    assert marked == []
+
+
+@pytest.mark.asyncio
+async def test_inline_handlers_treat_lease_lost_as_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LeaseLost 只是旧 Worker fencing：跳过且不写 failed。"""
+    from app.services import task_dispatch
+    from app.services.lease_service import LeaseLost
+
+    marked: list[tuple[Any, ...]] = []
+
+    async def fake_run(*_: Any, **__: Any) -> None:
+        raise LeaseLost("task-lease")
+
+    async def fake_mark(*args: Any) -> None:
+        marked.append(args)
+
+    monkeypatch.setattr(task_dispatch, "run_with_compatible_loop", fake_run)
+    monkeypatch.setattr(task_dispatch, "mark_task_failed", fake_mark)
+    settings = settings_with()
+
+    await task_dispatch.run_inline("task-lease-1", 1, settings)
+    await task_dispatch.resume_inline("task-lease-2", 1, settings)
+    await task_dispatch.clarify_inline("task-lease-3", 1, settings)
+
+    assert marked == []
 
 
 @pytest.mark.asyncio

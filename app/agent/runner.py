@@ -188,28 +188,104 @@ async def _snapshot(graph: Any, config: RunnableConfig) -> Any:
         return None
 
 
-def _snapshot_result(snapshot: Any) -> dict[str, Any] | None:
-    """图已完成（或已中断）但任务未投影时，从 checkpoint 重建投影结果。"""
-    if snapshot is None:
-        return None
-    values = dict(getattr(snapshot, "values", None) or {})
-    if not values:
-        return None
+class CheckpointMissing(SkippableDelivery, ConflictError):
+    """恢复动作找不到可用 checkpoint：任务无法自动恢复。"""
+
+
+def _snapshot_values(snapshot: Any) -> dict[str, Any]:
+    return dict(getattr(snapshot, "values", None) or {})
+
+
+def _snapshot_interrupt(snapshot: Any) -> dict[str, Any] | None:
     interrupts = tuple(getattr(snapshot, "interrupts", None) or ())
-    next_nodes = tuple(getattr(snapshot, "next", None) or ())
-    if interrupts:
-        return {**values, "__interrupt__": list(interrupts)}
-    if next_nodes:
-        # 图执行到一半崩溃：等待调用方以 None 继续，而不是直接投影
+    if not interrupts:
         return None
-    return values
+    value = getattr(interrupts[0], "value", None)
+    return value if isinstance(value, dict) else {"type": ""}
+
+
+def _pending_round(task: Task) -> int:
+    try:
+        return int((task.pending or {}).get("round") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _has_checkpoint(snapshot: Any) -> bool:
+    if snapshot is None or getattr(snapshot, "created_at", None) is None:
+        return False
+    return bool(
+        _snapshot_values(snapshot)
+        or tuple(getattr(snapshot, "next", None) or ())
+        or tuple(getattr(snapshot, "interrupts", None) or ())
+    )
+
+
+def decide_recovery(
+    *,
+    action: str,
+    task: Task,
+    snapshot: Any,
+    clarify_input: dict[str, Any],
+    initial: OpsState,
+) -> tuple[str, Any]:
+    """根据 checkpoint 决定本次是 resume / continue / project。
+
+    返回 `(mode, payload)`：
+    - `resume`：把 payload（Command）交给图，表示仍在原中断上恢复；
+    - `continue`：resume 已被消费、图在后续节点，用 None 继续；
+    - `project`：图已完成或已产生新中断，payload 是要投影的状态，不再执行图。
+
+    旧输入保护：clarify 只有 checkpoint 中断轮次与 Task pending 轮次一致时才发送；
+    中断已推进到下一轮或变成其它中断时直接投影，绝不把旧补充用于新一轮。
+    """
+    if not _has_checkpoint(snapshot):
+        if action == lease.ACTION_RUN:
+            return "resume", initial
+        raise CheckpointMissing(
+            f"任务 {task.id} 缺少可恢复的图检查点",
+            code="CHECKPOINT_MISSING",
+        )
+
+    values = _snapshot_values(snapshot)
+    next_nodes = tuple(getattr(snapshot, "next", None) or ())
+    interrupt = _snapshot_interrupt(snapshot)
+
+    if action == lease.ACTION_RUN:
+        if interrupt is not None:
+            return "project", {**values, "__interrupt__": list(snapshot.interrupts)}
+        if next_nodes:
+            return "continue", None
+        return "project", values
+
+    expected_type = (
+        "approval" if action == lease.ACTION_APPROVAL_RESUME else "clarify"
+    )
+    if interrupt is not None:
+        same_interrupt = str(interrupt.get("type") or "") == expected_type
+        if same_interrupt and expected_type == "clarify":
+            # 轮次不一致说明已进入下一轮澄清：旧补充必须失效
+            same_interrupt = int(interrupt.get("round") or 0) == _pending_round(task)
+        if same_interrupt:
+            resume_value: dict[str, Any] = (
+                dict(APPROVAL_RESUME_SIGNAL)
+                if expected_type == "approval"
+                else {"values": clarify_input}
+            )
+            return "resume", Command(resume=resume_value)
+        return "project", {**values, "__interrupt__": list(snapshot.interrupts)}
+
+    if next_nodes:
+        # resume 已被消费、图在后续节点：以 None 继续，不重复发送 Command(resume)
+        return "continue", None
+    return "project", values
 
 
 def _resume_expectation(action: str) -> tuple[TaskStatus, str]:
     if action == lease.ACTION_APPROVAL_RESUME:
-        return TaskStatus.WAITING_APPROVAL, "approval"
+        return TaskStatus.QUEUED, "approval"
     if action == lease.ACTION_CLARIFY_RESUME:
-        return TaskStatus.WAITING_INPUT, "clarify"
+        return TaskStatus.QUEUED, "clarify"
     raise BadRequestError(f"未知任务动作：{action}")
 
 
@@ -261,7 +337,7 @@ async def run_task(
             action = lease.ACTION_RUN
 
         if action == lease.ACTION_RUN:
-            if task.status not in (TaskStatus.QUEUED, TaskStatus.RUNNING):
+            if task.status is not TaskStatus.QUEUED:
                 raise TaskAlreadyStarted(
                     f"任务 {task_id} 当前状态为 {task.status}，不能重新执行",
                     code="TASK_ALREADY_STARTED",
@@ -294,6 +370,14 @@ async def run_task(
 
         initial = build_initial_state(task)
         clarify_input = dict(task.clarify_input or {})
+        expected_action = action
+        expected_version = int(task.action_version)
+        if action == lease.ACTION_RUN and task.action == lease.ACTION_IDLE:
+            # 脚本/历史数据直接调用 run_task（无 action）：规范化为初始 run 动作
+            task.action = lease.ACTION_RUN
+            task.action_version = expected_version + 1
+            await session.flush()
+            expected_version = int(task.action_version)
 
     if action == lease.ACTION_CLARIFY_RESUME and not clarify_input:
         raise TaskNotResumable(
@@ -341,8 +425,18 @@ async def run_task(
                     task_id=task_uuid,
                     owner=lease_owner,
                     ttl_seconds=ttl,
+                    expected_action=expected_action,
+                    expected_version=expected_version,
                 )
             if claimed is None:
+                # 可能是版本已被新动作推进（旧消息）而不是租约冲突
+                async with graph_database.session() as session:
+                    current = await session.get(Task, task_uuid)
+                if current is not None and int(current.action_version) != expected_version:
+                    raise StaleAction(
+                        f"任务 {task_id} 的动作版本已变为 {current.action_version}",
+                        code="TASK_ACTION_STALE",
+                    )
                 raise LeaseHeld(
                     f"任务 {task_id} 的租约仍由其他 Worker 持有",
                     code="TASK_LEASE_HELD",
@@ -369,38 +463,38 @@ async def run_task(
                 )
                 lease_token_handle = lease.CURRENT_LEASE_TOKEN.set(claimed.token)
 
+                snapshot = await _snapshot(graph, config)
+                try:
+                    mode, decision = decide_recovery(
+                        action=action,
+                        task=task,
+                        snapshot=snapshot,
+                        clarify_input=clarify_input,
+                        initial=initial,
+                    )
+                except CheckpointMissing as exc:
+                    # 恢复动作没有 checkpoint：明确不可自动恢复，fenced 失败收尾
+                    async with graph_database.session() as session:
+                        await mark_task_failed_fenced(
+                            session,
+                            task_id=task_uuid,
+                            code=exc.code,
+                            message=exc.message,
+                            lease_token=claimed.token,
+                        )
+                    raise
+
                 result: dict[str, Any] | None = None
-                if action == lease.ACTION_APPROVAL_RESUME:
-                    snapshot = await _snapshot(graph, config)
-                    if snapshot is None or not tuple(
-                        getattr(snapshot, "next", None) or ()
-                    ):
-                        raise TaskNotResumable(
-                            f"任务 {task_id} 缺少可恢复的图检查点",
-                            code="TASK_NOT_RESUMABLE",
-                        )
-                    payload: Any = Command(resume=dict(APPROVAL_RESUME_SIGNAL))
-                elif action == lease.ACTION_CLARIFY_RESUME:
-                    snapshot = await _snapshot(graph, config)
-                    if snapshot is None or not tuple(
-                        getattr(snapshot, "next", None) or ()
-                    ):
-                        raise TaskNotResumable(
-                            f"任务 {task_id} 缺少可恢复的图检查点",
-                            code="TASK_NOT_RESUMABLE",
-                        )
-                    payload = Command(resume={"values": clarify_input})
+                payload: Any
+                if mode == "project":
+                    # 图已完成或已产生新中断：直接幂等投影，不再发送旧 resume
+                    result = decision
+                    payload = None
+                elif mode == "continue":
+                    # resume 已被消费、图在后续节点：用 None 继续
+                    payload = None
                 else:
-                    snapshot = await _snapshot(graph, config)
-                    rebuilt = _snapshot_result(snapshot)
-                    if rebuilt is not None:
-                        # 图已完成/已中断但任务未投影：幂等投影，不重复执行
-                        result = rebuilt
-                        payload = None
-                    elif snapshot is not None and (getattr(snapshot, "values", None) or {}):
-                        payload = None
-                    else:
-                        payload = initial
+                    payload = decision
 
                 try:
                     if result is None:

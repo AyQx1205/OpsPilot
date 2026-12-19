@@ -11,7 +11,7 @@ import logging
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,7 +30,7 @@ from app.core.errors import (
     ServiceUnavailableError,
 )
 from app.core.redis import RedisClient
-from app.db.models.enums import TaskStatus, UserRole
+from app.db.models.enums import ExecutionStatus, TaskStatus, UserRole
 from app.db.models.users import User
 from app.db.models.workflow import Task
 from app.db.repositories.projects import ProjectRepository
@@ -50,7 +50,7 @@ from app.schemas.workflow import (
 from app.services import idempotency_service
 from app.services.authorization_service import AuthorizationService
 from app.services.lease_service import consume_clarify_token
-from app.services.task_dispatch import enqueue_clarify, enqueue_run, mark_task_failed
+from app.services.task_dispatch import enqueue_clarify, enqueue_run
 
 logger = logging.getLogger(__name__)
 
@@ -162,10 +162,7 @@ async def create_task(
     try:
         trigger = enqueue_run(str(task.id), 1, settings, background)
     except ServiceUnavailableError:
-        # 投递失败时把任务落为 failed，避免"接口 503 但任务永远 queued"
-        await mark_task_failed(
-            settings, str(task.id), "BROKER_UNAVAILABLE", "任务未投递到 worker"
-        )
+        # 投递失败可恢复：保留 queued + action/version，由恢复扫描重投；不写 failed
         logger.error(
             "api.task_enqueue_failed",
             extra={"event": "task", "task_id": str(task.id)},
@@ -228,8 +225,10 @@ async def clarify_task(
     try:
         enqueue_clarify(str(task.id), version, settings, background)
     except ServiceUnavailableError:
-        await mark_task_failed(
-            settings, str(task.id), "BROKER_UNAVAILABLE", "补充参数未投递到 worker"
+        # 补充参数已被原子接受：保留 queued + action/version，恢复扫描会重投
+        logger.error(
+            "api.clarify_enqueue_failed",
+            extra={"event": "task", "task_id": str(task.id)},
         )
         raise
     await session.refresh(task)
@@ -269,9 +268,14 @@ async def list_task_executions(
     session: SessionDep,
     page: PageDep,
     user: UserDep,
+    execution_status: Annotated[ExecutionStatus | None, Query(alias="status")] = None,
 ) -> Page[ExecutionRead]:
     await AuthorizationService(session).require_task_owner(user.id, task_id)
-    rows = list(await ExecutionRepository(session).list_by_task(task_id))
+    rows = list(
+        await ExecutionRepository(session).list_by_task(
+            task_id, status=execution_status
+        )
+    )
     window = rows[page.offset : page.offset + page.limit]
     return Page(
         items=[ExecutionRead.model_validate(row) for row in window],

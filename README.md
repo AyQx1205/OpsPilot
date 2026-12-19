@@ -549,12 +549,15 @@ python scripts\eval_retrieval.py         # hit@3 / MRR，低于阈值退出码�
 |---|---|
 | PostgreSQL advisory lock | 同一任务的图执行全程持有 session 级 advisory lock；Worker 崩溃连接断开时自动释放 |
 | 执行租约 | `tasks.lease_owner/lease_token/lease_expires_at` 原子抢占，按 TTL/3 心跳续租；过期后允许其他 Worker 接管 |
+| 状态机 | 只有 `queued` + 非 idle action + 版本匹配才能认领；认领同事务置 `running`；续租只对 `running` 生效 |
 | fencing | 任务/申请/执行/事件的写入都必须带匹配的 `lease_token`；旧 Worker 抛 `LEASE_LOST` 且零写入 |
 | 持久动作 | `tasks.action` + `action_version` 决定本次执行 run / clarify_resume / approval_resume；队列消息只带 `task_id` + `action_version` |
 | clarify 令牌 | 每次澄清中断生成一次性 `resume_token`，API 原子接受一次；重复/迟到提交 409，不污染下一轮 |
-| checkpoint 对账 | 接管前先读 checkpoint：图已完成但任务未投影时直接幂等投影，不重复执行 |
-| 恢复扫描 | beat 每 60s 扫描“queued 未投递成功”和“running 租约过期”，按当前 action 版本重新投递 |
-| 结果不确定 | MCP 传输中断/超时写入 `executions.status=unknown`，任务失败码 `EXECUTION_UNKNOWN`，不把可能已提交的副作用伪装成失败 |
+| checkpoint 对账 | 接管时区分：无 checkpoint 失败；仍在原中断则 resume；已进入下一轮/新中断则投影；resume 已消费则用 None 继续；已到 END 则幂等投影 |
+| 恢复扫描 | beat 每 60s 扫描“queued 未投递成功”和“running 租约过期”（先放回 queued），按当前 action 版本重新投递 |
+| 投递失败 | broker 失败不写 failed：保留 queued + action/version，由恢复扫描重投；只有未认领的初始执行异常才允许系统 failed |
+| 结果不确定 | MCP 传输中断/超时写入 `executions.status=unknown`，任务失败码 `EXECUTION_UNKNOWN`；`GET /tasks/{id}/executions?status=unknown` 可查询 |
+| 终态收尾 | 只有成功 Execution 对应的 Request 可 succeeded；未尝试 Request 为 cancelled；策略阻断为 failed；任务终结时 pending 审批由系统置 cancelled |
 
 **Langfuse**：配置 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 后，任务在 Langfuse 中呈现为 `trace → 节点 chain → LLM generation` 树，metadata 带 `task_id` / `user_id` / `project_id`；未配置时自动降级，不发起网络请求。
 

@@ -21,7 +21,10 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import clock
+from app.db.models.audit import AuditLog
 from app.db.models.enums import (
+    ActorType,
+    ApprovalStatus,
     ExecutionStatus,
     RequestStatus,
     TaskEventType,
@@ -29,6 +32,7 @@ from app.db.models.enums import (
 )
 from app.db.models.workflow import Task, TaskEvent
 from app.db.repositories.workflow import (
+    ApprovalRepository,
     ExecutionRepository,
     OpRequestRepository,
     TaskRepository,
@@ -61,6 +65,16 @@ _OPEN_REQUEST_STATUSES: tuple[RequestStatus, ...] = (
     RequestStatus.EXECUTING,
 )
 
+# 执行前被策略/审批状态阻断：这些申请明确没有被执行，终态为 failed
+POLICY_BLOCK_CODES: frozenset[str] = frozenset(
+    {
+        "POLICY_DENIED",
+        "REQUEST_MISSING",
+        "APPROVAL_REQUIRED",
+        "REQUEST_NOT_APPROVED",
+    }
+)
+
 
 def extract_interrupt(result: dict[str, Any]) -> dict[str, Any] | None:
     """从图执行结果里取出中断载荷（澄清或审批）。"""
@@ -91,33 +105,43 @@ async def _finalize_related(
 ) -> None:
     """任务终态与申请/执行台账同事务收尾。
 
-    - 已成功执行的申请保持 succeeded（真实副作用不会被伪装回滚）；
-    - 结果不确定（unknown）的执行保持申请为 executing，等待人工核对；
-    - 其余已审批/执行中的申请按任务终态收尾（succeeded 或 failed）。
+    严格按真实副作用收尾：
+    - 只有存在成功 Execution 的申请才能是 succeeded；
+    - 结果不确定（unknown）的执行保持申请为 executing，等待人工核对/重试；
+    - 任务 succeeded 但申请未执行 → cancelled（不能伪造成功）；
+    - 执行前策略阻断 → failed；其余未尝试申请 → cancelled；
+    - 任务终结时仍 pending 的审批由系统置为 cancelled，不留悬空审批。
     """
     executions = list(await ExecutionRepository(session).list_by_task(task.id))
-    succeeded = {
+    succeeded_requests = {
         item.request_id
         for item in executions
         if item.status == ExecutionStatus.SUCCEEDED and item.request_id is not None
     }
-    uncertain = {
+    uncertain_requests = {
         item.request_id
         for item in executions
         if item.status == ExecutionStatus.UNKNOWN and item.request_id is not None
     }
+    policy_blocked = task.error_code in POLICY_BLOCK_CODES
 
     for request in await OpRequestRepository(session).list_by_task(task.id):
         current = RequestStatus(request.status)
         if current not in _OPEN_REQUEST_STATUSES:
             continue
-        if status == TaskStatus.SUCCEEDED or request.id in succeeded:
+        if request.id in succeeded_requests:
             target = RequestStatus.SUCCEEDED
-        elif request.id in uncertain:
+        elif request.id in uncertain_requests:
             # 结果不确定：保留 executing，不把可能已提交的副作用标为失败
             continue
-        else:
+        elif status == TaskStatus.SUCCEEDED:
+            # 未执行的申请不能因任务成功而伪造成 succeeded
+            target = RequestStatus.CANCELLED
+        elif policy_blocked:
             target = RequestStatus.FAILED
+        else:
+            # 部分成功/中途失败后未尝试的申请：取消而不是伪造失败副作用
+            target = RequestStatus.CANCELLED
         await mark_request_status(
             session,
             [request.id],
@@ -129,13 +153,33 @@ async def _finalize_related(
     for execution in executions:
         if execution.status != ExecutionStatus.RUNNING:
             continue
-        if status == TaskStatus.SUCCEEDED:
+        if execution.request_id in succeeded_requests:
             execution.status = ExecutionStatus.SUCCEEDED
         elif task.error_code == "EXECUTION_UNKNOWN":
             execution.status = ExecutionStatus.UNKNOWN
         else:
             execution.status = ExecutionStatus.FAILED
         execution.finished_at = execution.finished_at or now
+
+    # 任务终结时仍 pending 的审批 → 系统取消（不是用户决定，也不是超时）
+    for approval in await ApprovalRepository(session).list_by_task(task.id):
+        if ApprovalStatus(approval.status) != ApprovalStatus.PENDING:
+            continue
+        approval.status = ApprovalStatus.CANCELLED
+        approval.decided_at = now
+        approval.comment = approval.comment or "任务已结束，审批由系统终结"
+        session.add(
+            AuditLog(
+                actor_type=ActorType.SYSTEM,
+                actor_id=None,
+                action="approval.cancelled",
+                target_type="approval",
+                target_id=str(approval.id),
+                task_id=task.id,
+                request_id=approval.request_id,
+                detail={"reason": task.error_code or task.status.value},
+            )
+        )
     await session.flush()
 
 

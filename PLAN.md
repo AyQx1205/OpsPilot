@@ -1164,3 +1164,33 @@ interrupt: {'type': 'approval', 'risk_level': 3}
 3. `UNKNOWN` 执行记录需要人工核对；迁移 downgrade 会因 unknown 数据中止，避免静默改写。
 4. 恢复扫描只处理 queued/running；waiting_approval/waiting_input 依赖审批/澄清动作显式唤醒。
 5. 未实现完整 Outbox：消息丢失由“状态 + 版本 + 恢复扫描”补偿，极端场景可能延迟恢复，但不破坏状态一致性。
+
+### 22.5 OPS-004-R1 返工记录（2026-12-19）
+
+审查反馈的修复：
+
+1. **落库真实 queued/running**：`consume_clarify_token`、`record_approval_decision`、`expire_approvals` 在同一事务把任务置 `queued`；`claim_task_lease` 只接受 `status=queued`、action 非 idle、action_version 匹配、租约空/过期，并在同一 UPDATE 中置 `running`；续租只对 `running` + 当前 token 生效；恢复扫描对 running 过期租约先 `requeue_expired_lease` 再重投。
+2. **完整 checkpoint 恢复判定**：新增 `decide_recovery`：
+   - 无 checkpoint → 恢复动作失败（`CHECKPOINT_MISSING`），不执行图；
+   - 中断类型/轮次与 Task pending 一致 → `Command(resume=...)`；
+   - 已产生下一轮 clarify 或其它新中断 → 直接投影 snapshot，不发送旧 resume；
+   - resume 已消费且图在后续节点 → 用 `None` 继续，不重复 Command；
+   - 已到 END → 幂等投影 Task/Request/Execution。
+   clarify 用 pending round/resume_token 与 snapshot interrupt round 对照，旧输入不会用于下一轮。
+3. **LeaseLost 与投递失败**：worker 与 inline dispatcher 把 `LeaseLost` 视为 skip；已接受 clarify/approval action 投递失败时保持 queued + action/version，不写 failed；worker 兜底 failed 仅限“未被认领的初始 run”。新增 broker 失败 → 恢复扫描重投 → 正常完成回归。
+4. **收紧终态收尾**：Task succeeded 不再把所有 open Request 写 succeeded；只有成功 Execution 对应 Request 可 succeeded；未尝试后续 Request 置 cancelled；策略阻断置 failed；pending Approval 在任务终结时由系统置 `cancelled`（新增枚举 + 迁移 + 审计）；`unknown` 执行记录可通过 `GET /tasks/{id}/executions?status=unknown` 查询，纳入人工对账。
+5. **模型与迁移**：Task 增加 `ix_tasks_lease_expires` 索引；新增 `b3e9f1c5d7a2_approval_cancelled.py`（升/降级均对历史数据 fail-closed）。
+6. **测试**：新增 `tests/integration/test_crash_recovery.py`（9 项：clarify/approval 写前崩溃、resume 已消费但图在 execute、产生新一轮 clarify、END 未投影、无 checkpoint、终态矩阵、成功不伪造申请成功、策略阻断）；`test_task_consistency.py` 增加认领条件、broker 失败→扫描重投→完成、跨项目配额竞争；`test_migration_approval_cancelled.py` 覆盖审批取消迁移。
+
+返工测试结果（真实执行，2026-12-19）：
+
+| 命令/范围 | 结果 |
+|---|---|
+| `pytest tests/unit -q` | **425 passed** |
+| `pytest tests/integration -q`（排除两个迁移 DDL 文件） | **233 passed** |
+| 新增 `tests/integration/test_crash_recovery.py` | **10 passed** |
+| 新增 `tests/unit/test_migration_approval_cancelled.py` | **4 passed** |
+| `ruff check app tests scripts migrations` | All checks passed |
+| `mypy app` | Success（109 source files） |
+
+未执行项：两个迁移 DDL 测试仍受沙箱 `DROP DATABASE` 卡 `ProcSignalBarrier` 限制；未启动容器；未做真实 Celery 多进程/网络分区联调。

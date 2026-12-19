@@ -132,6 +132,8 @@ def test_worker_exception_marks_task_failed(
                     project_id=PROJ_A,
                     input_text="worker 失败回归",
                     status=TaskStatus.QUEUED,
+                    action="run",
+                    action_version=1,
                 )
                 session.add(task)
                 await session.flush()

@@ -292,6 +292,7 @@ async def test_runner_requires_committed_decision(
         assert task is not None
         task.action = "approval_resume"
         task.action_version = 1
+        task.status = TaskStatus.QUEUED
     with pytest.raises(ApprovalNotResolved) as excinfo:
         await run_task(str(task_id), settings=settings)
     assert excinfo.value.code == "APPROVAL_NOT_RESOLVED"

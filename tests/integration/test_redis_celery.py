@@ -249,10 +249,10 @@ async def test_expire_approvals_task_marks_expired_and_resumes(
     assert await fetchval(db_dsn, "select count(*) from executions") == 0
 
 
-def test_broker_failure_marks_task_failed(
+def test_broker_failure_keeps_task_queued_for_recovery(
     seeded_client: Any, db_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """broker 不可用时接口 503，且任务不会永久停留在 queued。"""
+    """broker 不可用时接口 503，但已创建任务保持 queued 等待恢复扫描，不写 failed。"""
     from app.core.errors import ServiceUnavailableError
 
     def _boom(*_args: Any, **_kwargs: Any) -> None:
@@ -271,12 +271,18 @@ def test_broker_failure_marks_task_failed(
     assert response.status_code == 503
     assert response.json()["code"] == "BROKER_UNAVAILABLE"
 
-    state = _fetchval_sync(
+    status = _fetchval_sync(
         db_dsn,
-        "select status || '|' || error_code from tasks where client_request_id = $1",
+        "select status from tasks where client_request_id = $1",
         "broker-fail-0001",
     )
-    assert state == "failed|BROKER_UNAVAILABLE"
+    code = _fetchval_sync(
+        db_dsn,
+        "select coalesce(error_code, '') from tasks where client_request_id = $1",
+        "broker-fail-0001",
+    )
+    assert status == "queued"
+    assert code == ""
 
 
 def _fetchval_sync(dsn: str, sql: str, *args: Any) -> Any:

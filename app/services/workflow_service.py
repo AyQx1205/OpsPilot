@@ -536,6 +536,8 @@ async def record_approval_decision(
     if task is not None:
         task.action = "approval_resume"
         task.action_version = int(task.action_version) + 1
+        # 动作已接受：同一事务把任务放回 queued，等待 Worker 认领
+        task.status = TaskStatus.QUEUED
         action_version = int(task.action_version)
     await session.flush()
     return {
@@ -655,6 +657,7 @@ async def expire_approvals(session: AsyncSession, *, now: datetime) -> list[dict
             continue
         task.action = "approval_resume"
         task.action_version = int(task.action_version) + 1
+        task.status = TaskStatus.QUEUED
         versions[task_id] = int(task.action_version)
     for item in expired:
         item["action_version"] = versions.get(uuid.UUID(str(item["task_id"])), 0)
@@ -684,10 +687,17 @@ async def assert_executable(
                 f"审批未通过（{pending[0].status.value}），不能执行",
             )
 
+    # 允许已开始执行（executing）或已成功（succeeded）的申请继续，支持崩溃恢复的
+    # 幂等续跑；真正未审批/被拒绝的申请仍然阻断执行。
+    executable_statuses = (
+        RequestStatus.APPROVED,
+        RequestStatus.EXECUTING,
+        RequestStatus.SUCCEEDED,
+    )
     unapproved = [
         item.request_no
         for item in requests
-        if RequestStatus(item.status) != RequestStatus.APPROVED
+        if RequestStatus(item.status) not in executable_statuses
     ]
     if unapproved:
         raise ExecutionBlocked(

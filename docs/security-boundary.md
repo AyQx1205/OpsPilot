@@ -136,12 +136,15 @@ Authorization: Bearer <JWT>（AUTH_MODE=oidc_jwt，验签后取 sub）
 |---|---|---|
 | 执行互斥 | 任务级 PostgreSQL session advisory lock，图执行全程持有 | 连接断开自动释放；Redis 不再参与正确性判定，故障不放行 |
 | 执行租约 | `lease_owner/lease_token/lease_expires_at` 原子抢占 + TTL/3 心跳 | 过期后可被接管；旧 Worker 写入被 fence 拒绝（`LEASE_LOST`） |
+| 状态机 | 仅 queued + 非 idle action + 版本匹配可认领；认领同事务置 running | waiting 状态不会被直接执行；续租只对 running 生效 |
 | 结果 fencing | Task / Request / Execution / Event 写入校验 `lease_token` | 旧 Worker 零写入；不覆盖新 Worker 的终态 |
 | 持久动作 | `tasks.action` + `action_version`；队列仅传 task_id + 版本 | 重复/迟到消息按版本跳过；不依赖消息内容授权 |
 | clarify 令牌 | 中断发放一次性 `resume_token`，API 原子消费 | 重复/迟到提交 409；上一轮令牌不能恢复下一轮 |
-| checkpoint 对账 | 接管时读 snapshot，已完成则幂等投影 | 不重复执行已完成的副作用 |
+| checkpoint 对账 | 无 checkpoint 失败；原中断 resume；新中断/END 投影；resume 已消费用 None 继续；clarify 按轮次防止旧输入 | 不重复执行、不卡死、不复用旧澄清 |
 | 结果不确定 | 传输中断写 `executions.status=unknown` + `EXECUTION_UNKNOWN` | 不谎报失败、不伪装回滚；申请保持未终结状态待人工核对 |
 | 恢复扫描 | beat 扫描 queued 未投递与 running 过期租约 | 只是重新投递，互斥仍由 advisory lock + 租约保证 |
+| 投递失败 | broker 失败保持 queued + action/version | 不写 failed；由恢复扫描重投 |
+| 终态收尾 | 成功 Execution→succeeded；未尝试→cancelled；策略阻断→failed；pending 审批→cancelled | 不伪造成功、不留下悬空审批 |
 
 ## 9. 相关代码
 

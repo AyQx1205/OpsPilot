@@ -94,6 +94,8 @@ class ApprovalStatus(StrEnum):
     APPROVED = "approved"
     REJECTED = "rejected"
     EXPIRED = "expired"
+    # 任务失败/取消导致审批被系统终结（非用户决定）
+    CANCELLED = "cancelled"
 
 
 class ExecutionStatus(StrEnum):

@@ -135,6 +135,13 @@ def test_unknown_status_is_part_of_enum() -> None:
     assert ExecutionStatus.UNKNOWN.value == "unknown"
 
 
+def test_task_model_has_lease_expiry_index() -> None:
+    from app.db.models.workflow import Task
+
+    names = {index.name for index in Task.__table__.indexes}
+    assert "ix_tasks_lease_expires" in names
+
+
 def test_backfill_statement_targets_queued_and_running(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_migration()
     fake = FakeOp()

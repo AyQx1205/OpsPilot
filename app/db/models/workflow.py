@@ -42,6 +42,7 @@ class Task(TimestampMixin, Base):
     __table_args__ = (
         Index("ix_tasks_status_created", "status", "created_at"),
         Index("ix_tasks_user_created", "user_id", "created_at"),
+        Index("ix_tasks_lease_expires", "lease_expires_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)

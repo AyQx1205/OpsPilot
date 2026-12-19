@@ -29,6 +29,7 @@ from app.db.models.enums import TaskEventType, TaskStatus
 from app.db.models.workflow import Task, TaskEvent
 from app.db.repositories.workflow import TaskRepository
 from app.db.session import Database
+from app.services.lease_service import LeaseLost
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +118,7 @@ async def run_inline(task_id: str, action_version: int, settings: Settings) -> N
         _log_skipped("run", task_id, exc.code)
         return
     except Exception as exc:
-        if _is_task_locked(exc):
+        if isinstance(exc, LeaseLost) or _is_task_locked(exc):
             logger.warning(
                 "dispatch.run_locked", extra={"event": "task", "task_id": task_id}
             )
@@ -137,13 +138,16 @@ async def resume_inline(task_id: str, action_version: int, settings: Settings) -
         _log_skipped("resume", task_id, exc.code)
         return
     except Exception as exc:
-        if _is_task_locked(exc):
+        if isinstance(exc, LeaseLost) or _is_task_locked(exc):
             logger.warning(
                 "dispatch.resume_locked", extra={"event": "task", "task_id": task_id}
             )
             return
-        logger.exception("dispatch.resume_failed", extra={"event": "task", "task_id": task_id})
-        await mark_task_failed(settings, task_id, "RESUME_ERROR", "工作流恢复失败")
+        # 已接受的 action 不得因投递/执行异常被判 failed；保持 queued 等待恢复扫描
+        logger.exception(
+            "dispatch.resume_failed_recoverable",
+            extra={"event": "task", "task_id": task_id},
+        )
 
 
 async def clarify_inline(task_id: str, action_version: int, settings: Settings) -> None:
@@ -157,13 +161,15 @@ async def clarify_inline(task_id: str, action_version: int, settings: Settings) 
         _log_skipped("clarify", task_id, exc.code)
         return
     except Exception as exc:
-        if _is_task_locked(exc):
+        if isinstance(exc, LeaseLost) or _is_task_locked(exc):
             logger.warning(
                 "dispatch.clarify_locked", extra={"event": "task", "task_id": task_id}
             )
             return
-        logger.exception("dispatch.clarify_failed", extra={"event": "task", "task_id": task_id})
-        await mark_task_failed(settings, task_id, "CLARIFY_RESUME_ERROR", "补充参数后恢复失败")
+        logger.exception(
+            "dispatch.clarify_failed_recoverable",
+            extra={"event": "task", "task_id": task_id},
+        )
 
 
 def _enqueue(task: Any, *args: Any) -> None:

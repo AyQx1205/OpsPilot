@@ -591,6 +591,7 @@ async def test_inconsistent_approvals_fail_closed(
         assert task is not None
         task.action = "approval_resume"
         task.action_version = 1
+        task.status = TaskStatus.QUEUED
 
     # pending + 终态混合
     with pytest.raises(ApprovalNotResolved) as pending_mix:
@@ -627,9 +628,9 @@ async def test_inconsistent_approvals_fail_closed(
         await run_task(task_id, settings=settings)
     assert terminal_mix.value.details["reason"] == "APPROVAL_INCONSISTENT"
 
-    # 数据没有被擅自修正，任务仍在等待、没有执行、没有失败
+    # 数据没有被擅自修正：动作保持 queued 可恢复，没有执行、没有失败
     state = await task_state(settings, task_id)
-    assert state.status is TaskStatus.WAITING_APPROVAL
+    assert state.status is TaskStatus.QUEUED
     assert state.error_code is None
     assert sorted(row["status"] for row in await approval_rows(db_dsn, task_id)) == [
         "approved",
@@ -644,26 +645,26 @@ async def test_inconsistent_approvals_fail_closed(
 async def test_unexpected_exception_still_marks_task_failed(
     env: Any, settings: Any, db_dsn: str, mcp_caller: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """只有识别出的失效投递被跳过；未预期异常仍写 failed + ERROR 事件。"""
+    """执行期未预期异常由持有租约的 runner 做 fenced 失败收尾。"""
     from app.db.models.enums import TaskEventType
-    from app.worker import tasks as worker_tasks
 
     task_id = await create_task(settings, user_id=BOB, project_id=PROJ_A, text=RESOURCE_TEXT)
     async with mcp_caller() as caller:
         await wait_for_approval(settings, task_id, caller)
+        await approve(settings, task_id, approver_id=ALICE)
 
-    async def boom(*_: Any, **__: Any) -> dict[str, Any]:
-        raise RuntimeError("graph crashed")
+        async def boom(*_: Any, **__: Any) -> Any:
+            raise RuntimeError("graph crashed")
 
-    monkeypatch.setattr(worker_tasks, "run_task", boom)
-    monkeypatch.setattr(worker_tasks, "_settings", lambda: settings)
+        # 图本身已跑完，但结果投射阶段异常：runner 仍持有租约，必须 fenced 收尾
+        monkeypatch.setattr(runner, "apply_graph_result", boom)
 
-    with pytest.raises(RuntimeError):
-        await asyncio.to_thread(worker_tasks.run_workflow, task_id, 1)
+        with pytest.raises(RuntimeError):
+            await run_task(task_id, settings=settings, tool_client=caller)
 
     state = await task_state(settings, task_id)
     assert state.status is TaskStatus.FAILED
-    assert state.error_code == "RESUME_ERROR"
+    assert state.error_code == "WORKFLOW_ERROR"
     assert state.finished_at is not None
     assert (
         await fetchval(
@@ -674,5 +675,5 @@ async def test_unexpected_exception_still_marks_task_failed(
         )
         == 1
     )
-    # 失败收尾不改写审批事实
-    assert [row["status"] for row in await approval_rows(db_dsn, task_id)] == ["pending"]
+    # 失败收尾不改写已落库的审批事实
+    assert [row["status"] for row in await approval_rows(db_dsn, task_id)] == ["approved"]
